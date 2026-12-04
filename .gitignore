@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+bid_out/
+bid_*.json
+招投标日报_*.md
+.venv/
+venv/
+.DS_Store
+Thumbs.db

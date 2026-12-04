@@ -14,3 +14,6 @@ bid_probe/
 bid_*/
 *_run.log
 招投标周报_*.md
+bid_daily/
+bid_today/
+bid_ccgp/

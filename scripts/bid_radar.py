@@ -431,6 +431,115 @@ def crawl_static(sites):
     return out
 
 # ============================================================
+# 五之二、中国政府采购网（ccgp.gov.cn）——不需要人机验证的全国源
+#
+# ctbpsp.com 的价值在于「全国聚合」，但它每次要过 VAPTCHA 轨迹验证，无人值守做不到。
+# 而 ccgp 的地方公告列表是【原始发布源】，且：
+#   · 无验证，纯静态 GET
+#   · 列表每条自带 发布时间 / 地域 / 采购人 —— 正好是投标决策需要的字段
+#   · ctbpsp 抓的就是这批公告，走原始源等于跳过中间商
+# 代价：列表只保留最近约 20 页（实测 index_20 已退到 28 分钟前），
+#      所以必须高频轮询，跑一次覆盖不了全天。
+# ============================================================
+CCGP_SITES = [
+    dict(id=101, name="中国政府采购网·地方公告", url="http://www.ccgp.gov.cn/cggg/dfgg/",
+         mode="ccgp", cat="政府采购-地方"),
+    dict(id=102, name="中国政府采购网·中央公告", url="http://www.ccgp.gov.cn/cggg/zygg/",
+         mode="ccgp", cat="政府采购-中央"),
+]
+
+# 列表项结构（实测 2026-12-04）：
+# <li><a href="./cjgg/202612/t20261204_xxx.htm" title="标题">标题</a>
+#     <em rel="bxlx">成交公告</em> 发布时间：<em>2026-12-04 15:11</em>
+#     地域：<em>内蒙古</em> 采购人：<em>伊金霍洛旗公安局</em></li>
+CCGP_ITEM = re.compile(
+    r'<li>\s*<a\s+href="([^"]+)"[^>]*?title="([^"]*)"[^>]*>.*?</a>\s*'
+    r'<em\s+rel="bxlx">\s*([^<]*?)\s*</em>\s*'
+    r'发布时间[:：]\s*<em>([^<]*)</em>'
+    r'(?:\s*地域[:：]\s*<em>([^<]*)</em>)?'
+    r'(?:\s*采购人[:：]\s*<em>([^<]*)</em>)?', re.S)
+
+
+AGENT_PREFIX = re.compile(
+    r"^.{2,44}?(?:有限公司|有限责任公司|股份有限公司|公司|中心|事务所|研究院|交易平台)关于")
+PLATFORM_PREFIX = re.compile(r"^[［【\[][^］】\]]{0,24}[］】\]]")
+
+
+def clean_title(t):
+    """
+    剥掉标题里的代理机构前缀与平台前缀。
+    ccgp 的标题大量长这样：「中纬工程管理咨询有限公司关于苍南县第三人民医院…项目」
+    前缀里的「咨询」「中心」会污染关键词命中，也会把采购人挤到 40 字之外。
+    """
+    t = _clean(t)
+    t = PLATFORM_PREFIX.sub("", t)
+    t = AGENT_PREFIX.sub("", t)
+    return _clean(t)
+
+
+def parse_ccgp(html, base):
+    from urllib.parse import urljoin
+    out = []
+    for href, title, btype, dt, region, buyer in CCGP_ITEM.findall(html):
+        raw = _clean(title)
+        title = clean_title(raw)
+        if len(title) < 8:
+            continue
+        m = DATE_PAT.search(dt)
+        date = _d(m) if m else ""
+        if not date and re.match(r"\d{2}-\d{2}", dt or ""):
+            mm = DATE_MD_PAT.search(dt)
+            date = _md(mm) if mm else ""
+        out.append(dict(title=title[:200], date=date, ts=_clean(dt)[:16], dl="",
+                        url=urljoin(base, href), btype=_clean(btype),
+                        region=_clean(region), buyer=_clean(buyer), rawtitle=raw[:200]))
+    return out
+
+
+def crawl_ccgp(max_pages=20, since="", workers=6):
+    """
+    抓 ccgp 列表。index_N.htm 到上限后返回 404/500，抓到空页即停。
+    并发抓页，实测串行 6 页 3.3 秒，并发后 20 页约 2–3 秒。
+    """
+    res = []
+    for s in CCGP_SITES:
+        urls = [f'{s["url"]}index_{n}.htm' for n in range(1, max_pages + 1)]
+
+        def _one(u):
+            try:
+                return u, fetch_static(u, timeout=20)
+            except Exception:
+                return u, ""
+
+        pages = {}
+        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+            for u, h in ex.map(_one, urls):
+                pages[u] = h
+        items, seen, used = [], set(), 0
+        for u in urls:                       # 按页序累加，保证顺序
+            h = pages.get(u) or ""
+            if not h:
+                break                        # 到上限
+            got = parse_ccgp(h, s["url"])
+            if not got:
+                break
+            used += 1
+            for x in got:
+                if x["url"] in seen:
+                    continue
+                seen.add(x["url"])
+                items.append(x)
+            if since and got[-1]["date"] and got[-1]["date"] < since:
+                break
+        items.sort(key=lambda x: x["date"] or "", reverse=True)
+        res.append(dict(site=s, items=items, note=f"{used}页", sec=0))
+        _ts = [x["ts"] for x in items if x.get("ts")]
+        span = f"{_ts[-1]} ~ {_ts[0]}" if _ts else "—"
+        print(f'  [{s["id"]}] {s["name"]:<22}{len(items):>5} 条  {used}页  {span}', flush=True)
+    return res
+
+
+# ============================================================
 # 六、筛选
 # ============================================================
 def match_train(title, kws, neg):
@@ -796,8 +905,20 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
               ensure_ascii=False, indent=1)
 
     title = f"招投标情报周报 · {span} ~ {date}" if window > 1 else f"招投标情报日报 · {date}"
+    # 全国源覆盖时段：ccgp 列表只留最近 500 条≈半天，一天跑一次会漏掉更早的部分。
+    # 把「这次跑到几点」写进报告，才能判断有没有断层。
+    ccgp_cov, ccgp_n = "", 0
+    for r in results:
+        if r["site"].get("mode") == "ccgp":
+            ts = [x.get("ts") for x in r["items"] if x.get("ts")]
+            ccgp_n += len(r["items"])
+            if ts and (not ccgp_cov or ts[0] > ccgp_cov.split(" ~ ")[1]):
+                ccgp_cov = f"{ts[-1]} ~ {ts[0]}"
+    src_line = (f"**采集范围**：35 家名单站 + 中国政府采购网全国源（{ccgp_n} 条）  "
+                if ccgp_n else f"**采集范围**：{len(results)} 家平台  ")
     L = [f"# {title}", "",
-         f"**采集范围**：{len(results)} 家平台  ",
+         src_line,
+         (f"**全国源覆盖时段**：{ccgp_cov}  \n" if ccgp_cov else ""),
          f"**窗口内抓到**：{len([x for x in all_items if _eff(x) and _eff(x) >= span])} 条"
          f"（当日 {len(today_items)} 条）  ",
          f"**筛选口径**：{'企业培训业务规则（准入→剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
@@ -932,6 +1053,10 @@ def main():
     ap.add_argument("--scroll", type=int, default=8, help="每站向下滚动次数（越大覆盖越深，越慢）")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--rules", action="store_true", help="打印筛选规则词表规模后退出")
+    ap.add_argument("--ccgp-pages", type=int, default=25,
+                    help="中国政府采购网抓多少页（每页 20 条；实测列表上限 25 页≈1 天全量）")
+    ap.add_argument("--no-ccgp", action="store_true",
+                    help="不抓中国政府采购网（只跑 35 家名单站）")
     ap.add_argument("--no-deep", action="store_true",
                     help="跳过正文级资质审查（不抓详情页，快但会漏「投不了」的标）")
     ap.add_argument("--from-cache", default="", metavar="JSON",
@@ -997,6 +1122,18 @@ def main():
     rd = [s for s in todo if s["mode"] == "render"]
 
     results = []
+    if not a.no_ccgp:
+        from datetime import datetime as _dt, timedelta as _td
+        try:
+            _since = (_dt.strptime(a.date, "%Y-%m-%d")
+                      - _td(days=max(1, a.window) - 1)).strftime("%Y-%m-%d")
+        except Exception:
+            _since = a.date
+        print("— 中国政府采购网（全国，无验证）—")
+        try:
+            results += crawl_ccgp(max_pages=a.ccgp_pages, since=_since, workers=6)
+        except Exception as e:
+            print(f"  !! ccgp 采集失败：{type(e).__name__} {e}")
     if st:
         print("— 静态采集 —")
         results += crawl_static(st)

@@ -88,15 +88,14 @@ REJECT_BIZ = {
         "实训", "教学", "学历", "题库", "等级认定", "保育师", "照护师", "健康管理师", "护理",
     ],
     "A2_政府补贴就业特殊群体": [
-        "补贴", "三支一扶", "退役军人", "退役士兵", "残疾人",
-        "服刑人员", "农民工", "职业技能培训", "职业培训项目", "技能大赛",
-        # 「劳务」「就业」「创业」单独用会撞掉前程无忧能投的标：
-        #   劳务 → 劳务派遣服务采购（人力外包，能投）
-        #   就业 → 高校毕业生就业服务采购（校园招聘，能投）
-        # 故一律收窄成政府补贴场景的组合词。
-        "就业补贴", "就业帮扶", "就业技能培训", "就业困难人员", "就业专项资金",
-        "劳务品牌", "劳务协作", "劳务输出", "劳务经纪人",
-        "创业培训", "创业孵化", "创业担保贷款", "监督检查",
+        # 严格照《招投标信息 AI 筛选方案》A2 原文：「补贴、就业、劳务、三支一扶、
+        # 退役军人、退役士兵、残疾人、服刑人员、农民工、职业技能培训、职业培训项目、
+        # 技能大赛、创业、监督检查」。
+        # 曾一度把「劳务」收窄成「劳务品牌/劳务输出」，理由是劳务派遣是 51job 的正规
+        # 业务——这是错的：方案的业务边界是**企业培训与人力咨询**，不含劳务派遣外包。
+        # 「派遣」「外包」二字全文未出现，保留词里也没有。方案说排除就排除。
+        "补贴", "就业", "劳务", "三支一扶", "退役军人", "退役士兵", "残疾人",
+        "服刑人员", "农民工", "职业技能培训", "职业培训项目", "技能大赛", "创业", "监督检查",
     ],
     "A3_乡村振兴农业": [
         "乡村振兴", "高素质农民", "头雁", "农民", "农业实用", "农技", "农机", "渔船",
@@ -167,21 +166,6 @@ KEEP_BIZ = {
         "公开课", "在线学习", "学习平台", "E-Learning", "行动学习",
         "沙盘", "胜任力", "经验萃取",
     ],
-    # 实测补充：纯职业培训标（「XX年度招标采购从业人员培训」）既无行业属性也无
-    # 交付形态分，计分恒为 0 被误杀。这类标前程无忧有现成课程、能直接投，必须收。
-    "通用职业培训/公开课": [
-        "从业人员培训", "岗位培训", "业务培训", "能力提升培训", "专项培训",
-        "专题培训", "技能提升培训", "内训班", "培训班",
-    ],
-    # 实测补充：前程无忧的正规业务里，劳务派遣/人力外包是能直接投的标。
-    # 2026-12-04 实测到「邮政兴安盟 2027 年劳务派遣项目招标公告」「人保四平
-    # 劳务外包、劳务派遣服务管理费采购」两条真标，原规则全部挡在门外。
-    # 边界必须精确：泛用「外包」会把仓储物流、物业保洁、食堂外包全拉进来，
-    # 那些前程无忧投不了。只认人力资源口径的外包/派遣。
-    "人力资源服务（派遣/外包/招聘）": [
-        "劳务派遣", "人才派遣", "人力外包", "人力资源外包", "第三方人力外包",
-        "人事代理", "招聘流程外包", "薪酬外包", "劳务承揽", "人力资源服务采购",
-    ],
 }
 
 # 歧义词：单看命中不足以直接保留，需降级为「待定」人工看一眼。
@@ -189,11 +173,6 @@ KEEP_BIZ = {
 WEAK_KEEP = {
     "绩效", "测评", "沙盘", "梯队", "带教", "岗位价值", "定岗定编",
     "胜任力", "微课", "党性", "党建", "TTT",
-    # 「通用职业培训」整组降级：这类词同样会命中协会/机构的**招生简章**。
-    # 实测 2026-12-04「2026年度招标采购从业人员培训」链接指向小鹅通报名页，
-    # 是安徽招投标协会自己招生，不是招标。收进待定池让人工一眼判断，不直接保留。
-    "从业人员培训", "岗位培训", "业务培训", "能力提升培训", "专项培训",
-    "专题培训", "技能提升培训", "内训班", "培训班",
 }
 
 # ============================================================
@@ -299,10 +278,21 @@ def check_qualification(body):
     return False, None, None
 
 
-def score(title):
+def days_left(deadline, today=None):
+    """距开标还有几天。负数=已过期，None=日期解析失败。"""
+    try:
+        from datetime import date
+        y, m, dd = [int(x) for x in str(deadline).split("-")]
+        return (date(y, m, dd) - (today or date.today())).days
+    except Exception:
+        return None
+
+
+def score(title, deadline=None):
     """
     A/B/C/D 四层打分。返回 (总分, 明细 dict)。
     A 层规模类与 D 层客户名单类缺数据源，固定 0 分并在 missing 里标明。
+    deadline 有值时按方案 D 层规则判断「距开标≥14天 +1 / <5天标注时间紧张」。
     """
     d = {}
     missing = []
@@ -355,6 +345,16 @@ def score(title):
     if _hits(title, KEY_ACCOUNT):
         dd += 2
         d["D_列名客户"] = 2
+    # 方案 D 层原文：「预留开标日期：距开标≥14天+1（时间充裕）、<5天标注
+    # '时间紧张'、已过开标日直接剔除」。过期剔除在 classify 里做，这里只加分/标注。
+    if deadline:
+        days = days_left(deadline)
+        if days is not None:
+            if days >= 14:
+                dd += 1
+                d["D_距开标≥14天"] = 1
+            elif days < 5:
+                d[f"D_时间紧张仅{days}天"] = 0
     m = AMOUNT_RE.search(title)
     if m:
         v = float(m.group(1))
@@ -394,16 +394,24 @@ def check_gate(title):
     return keep or None
 
 
-def classify(title, body="", deep=False):
+def classify(title, body="", deep=False, deadline=None):
     """
     主入口。严格按「准入 → 剔除 → 保留 → 计分」执行。
     返回 dict(status, stage, reason, groups, score, ...)
       status: keep / pending / reject
       stage : 在哪一层被判定的（便于对账，也便于客户据理力争）
+    deadline: 开标/投标截止日。方案 D 层要求「已过开标日直接剔除」。
     """
     title = re.sub(r"\s+", " ", title or "").strip()
     if not title:
         return dict(status="reject", stage="空标题", reason="标题为空", groups=[], score=0)
+
+    # 时效剔除（方案 D 层）：开标日已过 = 没有投标机会，后面的判断都不必做。
+    if deadline:
+        dl = days_left(deadline)
+        if dl is not None and dl < 0:
+            return dict(status="reject", stage="时效", cat="已过开标日",
+                        reason=f"开标日 {deadline} 已过 {-dl} 天", groups=[], score=0)
 
     # ---------- 第 0 层：准入 ----------
     gate = check_gate(title)
@@ -449,7 +457,7 @@ def classify(title, body="", deep=False):
         flat = [w for _, ws in keep for w in ws]
         strong = [w for w in flat if w not in WEAK_KEEP]
         groups = [g for g, _ in keep]
-        total, sc = score(title)
+        total, sc = score(title, deadline)
         if strong:
             return dict(status="keep", stage="保留词", reason=f"命中 {'、'.join(strong[:4])}",
                         groups=groups, score=total, scoredetail=sc)
@@ -459,7 +467,7 @@ def classify(title, body="", deep=False):
                     groups=groups, score=total, scoredetail=sc)
 
     # ---------- 第 3 层：计分 ----------
-    total, sc = score(title)
+    total, sc = score(title, deadline)
     if total >= SCORE_KEEP:
         st, why = "keep", f"计分 {total}≥{SCORE_KEEP}"
     elif total >= SCORE_PENDING:

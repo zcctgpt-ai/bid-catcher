@@ -483,7 +483,8 @@ def build_pools(results, date, days=30, mode="train", extra_kws=None):
                                               stage="关键词", reason="命中自定义词"))
                 continue
 
-            res = R.classify(it["title"], it.get("body", ""), deep=False)
+            res = R.classify(it["title"], it.get("body", ""), deep=False,
+                             deadline=it.get("dl") or "")
             rec = dict(**row, groups="、".join(res.get("groups") or []),
                        kw=res.get("reason", ""), score=res.get("score", 0),
                        stage=res.get("stage", ""), reason=res.get("reason", ""),

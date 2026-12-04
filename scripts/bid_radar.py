@@ -448,7 +448,220 @@ def match_train(title, kws, neg):
     return hits
 
 # ============================================================
-# 七、输出
+# 七、详情页补充：资质审查 / 截止日 / 预算 / 采购人
+#
+# 方案 3.1(3) 要求读公告正文的「供应商资格要求」，命中我方不具备的硬性资质
+# 就剔除——目的很明确：不要等销售跟进完才发现投不了标。
+# 只对保留池/待定池的少量条目抓详情，成本可控。
+# ============================================================
+BUDGET_RE = re.compile(
+    r"(?:预算金额|采购预算|项目预算|最高限价|控制价|招标控制价|预算价|"
+    r"合同估算价|采购估算价|预计采购金额)([^\d]{0,16})([\d,，\.]+)\s*(万元|万|元)?")
+BUYER_RE = re.compile(
+    r"(?:采购人|采购单位|招标人|招标单位|建设单位)(?:名称)?[:：\s]{0,6}"
+    r"([^\n，,。；;|]{4,40}(?:公司|集团|局|厅|委|办|院|校|中心|事业部|分行|支行|分公司|管理处|办公室))")
+BUYER_BAD = re.compile(r"(主体责任|穿透式|监管|要求|应当|必须|负责|按照|以下|上述)")
+
+
+def abs_url(u, base=""):
+    """相对链接补全。中国铁塔等站返回 /zgtt/... 这种相对路径。"""
+    from urllib.parse import urljoin
+    if not u:
+        return ""
+    if u.startswith("http"):
+        return u
+    return urljoin(base or "", u)
+
+
+def detail_text(html):
+    """详情页 HTML → 纯文本。去掉导航行，正文保留换行便于定位证据句。"""
+    lines = [x for x in html_to_lines(html) if x and not NAV_NOISE.match(x)]
+    return "\n".join(lines)[:90000]
+
+
+def extract_fields(text):
+    """
+    从详情正文抽取投标关键字段。
+    截止日优先取「投标截止/开标时间」附近的日期，拿不到才退回第一个日期。
+    """
+    dl, budget, buyer = "", "", ""
+    for m in DATE_PAT.finditer(text):
+        ctx = text[max(0, m.start() - 46): m.start()]
+        if DEADLINE_LABEL.search(ctx):
+            dl = _d(m)
+            break
+    mb = BUDGET_RE.search(text)
+    if mb:
+        unit = mb.group(3) or ("万元" if "万" in mb.group(1) else "元")
+        budget = f"{mb.group(2).replace(' ', '')}{unit}"[:20]
+    # 「招 标 人：XX学院」这种字间带空格的写法很常见，字段匹配走去空格副本
+    flat = re.sub(r"[\s\u00a0\u3000]+", "", text)
+    if not budget:
+        mb = BUDGET_RE.search(flat)
+        if mb:
+            unit = mb.group(3) or ("万元" if "万" in mb.group(1) else "元")
+            budget = f"{mb.group(2)}{unit}"[:20]
+    mu = BUYER_RE.search(flat)
+    if mu and not BUYER_BAD.search(mu.group(1)):
+        buyer = _clean(mu.group(1))[:40]
+    return dl, budget, buyer
+
+
+def body_is_bid(text):
+    """
+    正文是否够格做资质判断。
+    只看长度不够，只看「投标人/供应商」也不够——安徽站的导航条里就有
+    「投标人」「供应商」「中标」字样，实测 2008 字全是导航却被判成正文，
+    拿它审资质会得出「没有资质问题」的假结论。
+    改用公告正文独有的结构性词（资格/截止/递交/预算金额/评审办法…），至少命中 3 个。
+    """
+    if not text or len(text) < 400:
+        return False
+    marks = ("资格", "截止", "递交", "报名", "预算金额", "最高限价", "评审办法",
+             "联系方式", "响应文件", "采购需求", "合同履行", "开标时间", "评标")
+    return sum(1 for m in marks if m in text) >= 3
+
+
+def fetch_render_batch(urls, timeout=40000):
+    """
+    一个浏览器实例批量取详情页正文，返回 {url: text}。
+    **必须取最长 frame 的 inner_text**：政采云等站把正文塞在 about:blank 的 iframe 里，
+    page.content() 只拿顶层文档，正文会全部丢失（实测 391 字 vs 1762 字）。
+    """
+    out = {}
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return out
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome", headless=True,
+                                     args=["--no-sandbox", "--disable-dev-shm-usage"])
+        ctx = browser.new_context(viewport={"width": 1500, "height": 1600},
+                                  locale="zh-CN", user_agent=UA)
+        page = ctx.new_page()
+        page.set_default_timeout(timeout)
+        for u in urls:
+            best = ""
+            try:
+                page.goto(u, wait_until="domcontentloaded", timeout=timeout)
+                page.wait_for_timeout(1800)
+                for fr in page.frames:
+                    try:
+                        t = fr.inner_text("body") or ""
+                    except Exception:
+                        t = ""
+                    if len(t) > len(best):
+                        best = t
+            except Exception:
+                best = ""
+            out[u] = best
+        try:
+            browser.close()
+        except Exception:
+            pass
+    return out
+
+
+def enrich_details(rows, base_map=None, allow_render=True):
+    """
+    给保留/待定条目回填 body / dl / budget / buyer，原地修改。
+    先用并发静态请求；正文太短（SPA 或 JS 渲染站）的再用浏览器补。
+    """
+    base_map = base_map or {}
+    stat = dict(tried=len(rows), static=0, render=0, fail=0, nolink=0)
+    todo = []
+    for r in rows:
+        u = abs_url(r.get("url", ""), base_map.get(r.get("platform", ""), ""))
+        r["absurl"] = u
+        if not u.startswith("http"):
+            stat["nolink"] += 1
+            continue
+        todo.append(r)
+    if not todo:
+        return stat
+
+    def _one(r):
+        try:
+            h = fetch_static(r["absurl"], timeout=18)
+            return r, detail_text(h)
+        except Exception:
+            return r, ""
+
+    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+        for r, txt in ex.map(_one, todo):
+            if len(txt) >= 260:
+                r["body"] = txt
+                stat["static"] += 1
+            else:
+                r["body"] = txt
+
+    short = [r for r in todo if not body_is_bid(r.get("body") or "")]
+    if allow_render and short:
+        got = fetch_render_batch([r["absurl"] for r in short[:20]])
+        for r in short[:20]:
+            txt = re.sub(r"\n{2,}", "\n", got.get(r["absurl"], ""))[:90000]
+            if len(txt) > len(r.get("body") or ""):
+                r["body"] = txt
+                stat["render"] += 1
+
+    for r in todo:
+        body = r.get("body") or ""
+        r["body_ok"] = body_is_bid(body)          # 正文是否够用来做资质判断
+        if not r["body_ok"]:
+            stat["fail"] += 1
+        dl, budget, buyer = extract_fields(body)
+        if dl and not r.get("dl"):
+            r["dl"] = dl
+        if budget:
+            r["budget"] = budget
+        if buyer:
+            r["buyer"] = buyer
+    return stat
+
+
+def apply_deep(pools, reject_stat, base_map=None):
+    """对保留/待定池做正文级资质审查，命中我方不具备的硬资质就移入剔除池。"""
+    targets = pools["keep"] + pools["pending"]
+    if not targets:
+        return dict(tried=0, static=0, render=0, fail=0, nolink=0, qual=0, checked=0, unchecked=0)
+    stat = enrich_details(targets, base_map)
+    keep, pend, qual, checked = [], [], 0, 0
+    for bucket, src in (("keep", pools["keep"]), ("pending", pools["pending"])):
+        for r in src:
+            if not r.get("body_ok"):
+                # 正文取不到就**不下结论**：既不说它能投，也不说它投不了。
+                r["qual_state"] = "未核"
+                (keep if bucket == "keep" else pend).append(r)
+                continue
+            checked += 1
+            res = R.classify(r["title"], r.get("body", ""), deep=True,
+                             deadline=r.get("dl") or "")
+            r["deep"] = True
+            r["qual_state"] = "已审"
+            r["score"] = res.get("score", r.get("score"))
+            if res["status"] == "reject":
+                r["stage"] = res.get("stage", "深度复核")
+                r["reason"] = res.get("reason", "")
+                pools["reject"].append(r)
+                key = res.get("cat") or res.get("stage") or "深度复核"
+                reject_stat[key] = reject_stat.get(key, 0) + 1
+                if res.get("stage") == "资质审查":
+                    qual += 1
+            elif res["status"] == "pending":
+                if res.get("stage") == "歧义词":
+                    r["reason"] = res.get("reason", r.get("reason"))
+                pend.append(r)
+            else:
+                keep.append(r)
+    pools["keep"], pools["pending"] = keep, pend
+    stat["qual"] = qual
+    stat["checked"] = checked
+    stat["unchecked"] = len(targets) - checked
+    return stat
+
+
+# ============================================================
+# 八、输出
 # ============================================================
 def build_pools(results, date, days=30, mode="train", extra_kws=None):
     """
@@ -470,7 +683,8 @@ def build_pools(results, date, days=30, mode="train", extra_kws=None):
         s = r["site"]
         for it in r["items"]:
             eff = it.get("date") or it.get("dl") or ""      # 没发布日就用截止日兜底
-            row = dict(platform=s["name"], cat=s["cat"], mode=s["mode"], eff=eff, **it)
+            row = dict(platform=s["name"], cat=s["cat"], mode=s["mode"],
+                       base=s.get("url", ""), eff=eff, **it)
             all_items.append(row)
             if eff and eff < floor:
                 continue
@@ -522,11 +736,30 @@ def audit_misses(pools):
     return out
 
 
-def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=None, window=1):
+def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=None,
+                 window=1, deep=True):
     from datetime import datetime, timedelta
     os.makedirs(outdir, exist_ok=True)
     all_items, pools, reject_stat = build_pools(results, date, days, mode, extra_kws)
     today_items = [x for x in all_items if x["date"] == date]
+
+    # 正文级资质审查（方案 3.1(3)）：只发生在保留/待定池，条数少、代价可控。
+    dstat = dict(tried=0, static=0, render=0, fail=0, nolink=0, qual=0)
+    if deep and mode == "train":
+        base_map = {s["name"]: s["url"] for s in SITES}
+        for s in results:
+            base_map.setdefault(s["site"]["name"], s["site"].get("url", ""))
+        dstat = apply_deep(pools, reject_stat, base_map)
+        if dstat["tried"]:
+            print(f"  详情页回填：{dstat['tried']} 条 → 静态 {dstat['static']} / "
+                  f"渲染 {dstat['render']}｜已审 {dstat.get('checked', 0)} "
+                  f"未核 {dstat.get('unchecked', 0)}｜资质剔除 {dstat['qual']}")
+        # 正文太长，落库只留前 500 字作证据
+        for lst in (pools["keep"], pools["pending"]):
+            for r in lst:
+                if r.get("body"):
+                    r["body"] = r["body"][:500]
+
     audit = audit_misses(pools)
 
     # 窗口口径：window=1 即「当天」，window=7 即「近 7 天含当天」
@@ -550,7 +783,7 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
                    sites_ok=len(results), total=len(all_items),
                    today=len(today_items), inwin=len([x for x in all_items if _eff(x) and _eff(x) >= span]),
                    keep=pools["keep"], pending=pools["pending"], reject=pools["reject"],
-                   reject_stat=reject_stat, items=all_items,
+                   reject_stat=reject_stat, detail_stat=dstat, items=all_items,
                    blocked={str(k): v for k, v in BLOCKED.items()}),
               open(os.path.join(outdir, f"bid_{date}.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
@@ -560,17 +793,25 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
          f"**采集范围**：{len(results)} 家平台  ",
          f"**窗口内抓到**：{len([x for x in all_items if _eff(x) and _eff(x) >= span])} 条"
          f"（当日 {len(today_items)} 条）  ",
-         f"**筛选口径**：{'企业培训/人力服务业务规则（准入→剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
+         f"**筛选口径**：{'企业培训业务规则（准入→剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
 
     # ---------- 保留池 ----------
     L += ["## 一、保留池（可直接跟进）", "",
-          f"窗口内 **{len(keep_t)}** 条", ""]
+          f"窗口内 **{len(keep_t)}** 条"
+          + (f"｜已读正文审资质 {sum(1 for x in keep_t if x.get('qual_state') == '已审')} 条，"
+             f"未取到正文 {sum(1 for x in keep_t if x.get('qual_state') != '已审')} 条"
+             if keep_t else ""), ""]
     if keep_t:
-        L += ["| 发布 | 截止 | 平台 | 标题 | 命中依据 | 得分 |", "|---|---|---|---|---|---|"]
+        L += ["| 发布 | 截止 | 预算 | 平台 | 标题 | 资质 | 得分 |",
+              "|---|---|---|---|---|---|---|"]
         _k = sorted(keep_t, key=_eff, reverse=True)   # 先日期新→旧
-        for h in sorted(_k, key=lambda x: -(x.get("score") or 0)):         # 再分数高→低
-            L.append(f'| {h.get("date") or "—"} | {h.get("dl") or "—"} | {h["platform"]} '
-                     f'| [{h["title"]}]({h["url"]}) | {h["reason"]} | {h["score"]} |')
+        _k = sorted(_k, key=lambda x: -(x.get("score") or 0))         # 再分数高→低
+        _k = sorted(_k, key=lambda x: x.get("dl") or "9999-99-99")    # 快截止的排最前
+        for h in _k:
+            L.append(f'| {h.get("date") or "—"} | {h.get("dl") or "—"} '
+                     f'| {h.get("budget") or "—"} | {h["platform"]} '
+                     f'| [{h["title"]}]({h["url"]}) '
+                     f'| {h.get("qual_state") or "未核"} | {h["score"]} |')
     else:
         L.append("_窗口内无保留线索。_")
     if keep_nd:
@@ -583,10 +824,12 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
     L += ["## 二、待定池（建议人工扫一眼）", "",
           f"窗口内 **{len(pend_t)}** 条", ""]
     if pend_t:
-        L += ["| 发布 | 截止 | 平台 | 标题 | 待定原因 | 得分 |", "|---|---|---|---|---|---|"]
+        L += ["| 发布 | 截止 | 预算 | 平台 | 标题 | 待定原因 | 得分 |",
+              "|---|---|---|---|---|---|---|"]
         _p = sorted(pend_t, key=_eff, reverse=True)
         for h in sorted(_p, key=lambda x: -(x.get("score") or 0)):
-            L.append(f'| {h.get("date") or "—"} | {h.get("dl") or "—"} | {h["platform"]} '
+            L.append(f'| {h.get("date") or "—"} | {h.get("dl") or "—"} '
+                     f'| {h.get("budget") or "—"} | {h["platform"]} '
                      f'| [{h["title"]}]({h["url"]}) | {h["reason"]} | {h["score"]} |')
     else:
         L.append("_窗口内无待定线索。_")
@@ -618,6 +861,25 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
     L += ["## 四、剔除统计（按原因）", "", "| 剔除原因 | 条数 |", "|---|---|"]
     for k, v in sorted(reject_stat.items(), key=lambda x: -x[1]):
         L.append(f"| {k} | {v} |")
+    L += ["", ""]
+
+    # ---------- 资质审查明细 ----------
+    qrej = [x for x in pools["reject"] if x.get("stage") == "资质审查"]
+    nchk, nun = dstat.get("checked", 0), dstat.get("unchecked", 0)
+    L += ["### 资质审查（正文级）", "",
+          f"保留池+待定池共 {dstat['tried']} 条，读到正文并完成审查 **{nchk}** 条，"
+          f"正文未取到 **{nun}** 条（未核，不代表没有问题）。", ""]
+    if qrej:
+        L += [f"其中 **{len(qrej)}** 条：标题看着能投，读到正文的供应商资格要求才发现投不了。", "",
+              "| 平台 | 标题 | 不具备的资质 | 正文原句 |", "|---|---|---|---|"]
+        for h in qrej:
+            ev = (h.get("reason") or "").split("｜")[-1][:80]
+            cat = (h.get("reason") or "").split("｜")[0][:24]
+            L.append(f'| {h["platform"]} | [{h["title"][:40]}]({h["url"]}) | {cat} | {ev} |')
+    elif dstat["tried"]:
+        L.append(f"已读正文的 {nchk} 条**未见**我方不具备的硬性资质要求。")
+    else:
+        L.append("_本期无保留/待定条目，未触发正文审查。_")
     L += ["", ""]
 
     # ---------- 采集量 ----------
@@ -663,6 +925,8 @@ def main():
     ap.add_argument("--scroll", type=int, default=8, help="每站向下滚动次数（越大覆盖越深，越慢）")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--rules", action="store_true", help="打印筛选规则词表规模后退出")
+    ap.add_argument("--no-deep", action="store_true",
+                    help="跳过正文级资质审查（不抓详情页，快但会漏「投不了」的标）")
     ap.add_argument("--from-cache", default="", metavar="JSON",
                     help="不重新抓取，直接用上次的 bid_YYYY-MM-DD.json 重算筛选（调规则时用）")
     a = ap.parse_args()
@@ -707,7 +971,8 @@ def main():
                 url=it.get("url", ""), train=it.get("train", False)))
         results = list(by_site.values())
         print(f"缓存重放：{len(results)} 家 / {len(cache.get('items', []))} 条\n")
-        write_report(a.date, results, extra, a.out, max(a.days, a.window), mode=mode, extra_kws=extra, window=a.window)
+        write_report(a.date, results, extra, a.out, max(a.days, a.window), mode=mode,
+                     extra_kws=extra, window=a.window, deep=not a.no_deep)
         return
 
     todo = SITES
@@ -734,7 +999,8 @@ def main():
             results += crawl_render(rd, a.date, headless=not a.headed, max_scroll=a.scroll)
         except ImportError:
             print("!! 未安装 playwright，跳过渲染站。执行：pip install playwright")
-    write_report(a.date, results, extra, a.out, max(a.days, a.window), mode=mode, extra_kws=extra, window=a.window)
+    write_report(a.date, results, extra, a.out, max(a.days, a.window), mode=mode,
+                 extra_kws=extra, window=a.window, deep=not a.no_deep)
 
 if __name__ == "__main__":
     main()

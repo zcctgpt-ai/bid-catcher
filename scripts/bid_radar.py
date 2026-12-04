@@ -126,6 +126,14 @@ def fetch_static(url, timeout=25):
 # 四、解析（三路兼容：表格行 / 列表项 / 纯文本行）
 # ============================================================
 DATE_PAT = re.compile(r"(20\d{2})\s*[-/\.年]\s*(\d{1,2})\s*[-/\.月]\s*(\d{1,2})")
+# 只有月日、无年份（安徽/华润等站常见「12-04」）
+DATE_MD_PAT = re.compile(r"(?<!\d)(\d{1,2})\s*[-/月]\s*(\d{1,2})(?!\d)")
+# 投标场景的关键字段：截止/开标时间比发布日期更值钱
+DEADLINE_LABEL = re.compile(r"(截止时间|报名截止|投标截止|报价截止|递交截止|响应文件(递交)?截止|"
+                            r"开标时间|竞标截止|获取.*文件.*截止)")
+# 「采购单位：XXX」「联系方式：」这类不是标题
+META_LINE = re.compile(r"^(采购单位|招标单位|采购人|招标人|发布时间|发布日期|截止时间|开标时间|"
+                       r"联系人|联系电话|联系方式|地址|代理机构|预算金额|项目编号|所属地区)[:：]")
 NAV_NOISE = re.compile(r"^(更多|查看|详情|下一页|上一页|首页|尾页|查看更多|帮助中心|操作指引|"
                        r"法律法规|关于我们|网站地图|联系我们|用户登录|免费注册|注册|登录)$")
 
@@ -166,6 +174,72 @@ def parse_rows(html, base):
         out.append(dict(title=title[:200], date=date, url=url))
     return out
 
+def _md(m, base_year=None):
+    """补全只有月日的日期。跨年时减一年。"""
+    y = base_year or int(time.strftime("%Y"))
+    try:
+        d = f"{y}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+        if d > time.strftime("%Y-%m-%d"):
+            d = f"{y - 1}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+        return d
+    except Exception:
+        return ""
+
+
+def find_date_near(lines, i, rad=10):
+    """
+    在条目附近找日期，区分「发布日期」与「投标截止时间」。
+    实测：人保e采、东航等站只给「截止时间」不给发布时间，而这个字段对投标更有用。
+
+    搜索顺序很关键：本行 → 向后 → 向前。人保的结构是
+      标题(第1行) … 采购单位(第7行) / 截止时间：(第9行) / 2026-12-10(第10行)
+    若先向前找，会命中上一条的日期，整站日期全部串位。
+    """
+    date, dl = "", ""
+    n = len(lines)
+    order = [i] + list(range(i + 1, min(n, i + rad + 1))) + list(range(i - 1, max(-1, i - rad - 1), -1))
+    for j in order:
+        txt = lines[j]
+        clean = _clean(txt)
+        if not clean or len(clean) > 30:
+            continue
+        m = DATE_PAT.search(txt)
+        d = _d(m) if m else ""
+        if not d and len(clean) <= 14:
+            m2 = DATE_MD_PAT.search(txt)
+            d = _md(m2) if m2 else ""
+        if not d:
+            continue
+        ctx = clean + " " + (_clean(lines[j - 1]) if j > 0 else "")
+        if DEADLINE_LABEL.search(ctx):
+            dl = dl or d
+        else:
+            date = date or d
+        if date and dl:
+            break
+    return date, dl
+
+
+def html_to_lines(html):
+    """
+    HTML → 文本行。静态站大量用 <li>/<div> 列表，标题在 <a> 内、日期在同级 <span>，
+    parse_rows 只认 <tr> 表格、parse_links 只看 <a> 内部，这类站就全丢日期。
+    """
+    h = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.S | re.I)
+    h = re.sub(r"</(div|li|tr|p|dd|dt|h[1-6]|section|article|td|th)>", "\n", h, flags=re.I)
+    h = re.sub(r"<br\s*/?>", "\n", h, flags=re.I)
+    h = re.sub(r"<[^>]+>", " ", h)
+    h = (h.replace("&nbsp;", " ").replace("&amp;", "&")
+          .replace("&lt;", "<").replace("&gt;", ">").replace("&#39;", "'"))
+    return [_clean(x) for x in h.split("\n")]
+
+
+def html_anchors(html):
+    return [(_clean(re.sub(r"<[^>]+>", " ", inner)), href)
+            for href, inner in re.findall(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                                          html, re.S | re.I)]
+
+
 def parse_lines(lines, anchors):
     out = []
     n = len(lines)
@@ -173,18 +247,11 @@ def parse_lines(lines, anchors):
         t = _clean(ln)
         if not (10 <= len(t) <= 200) or not BID_REQ.search(t) or NAV_NOISE.match(t):
             continue
+        if META_LINE.match(t):
+            continue
         if re.fullmatch(r"[\d\s\-/\.年月日:]+", t):
             continue
-        m = DATE_PAT.search(t)
-        date = _d(m) if m else ""
-        if not date:
-            for j in range(max(0, i - 3), min(n, i + 4)):
-                if j == i:
-                    continue
-                mm = DATE_PAT.search(lines[j])
-                if mm and len(_clean(lines[j])) <= 24:
-                    date = _d(mm)
-                    break
+        date, dl = find_date_near(lines, i)
         title = _clean(DATE_PAT.sub("", t))
         if len(title) < 10:
             continue
@@ -193,7 +260,7 @@ def parse_lines(lines, anchors):
             if at and (at in t or t in at) and len(at) > 8:
                 url = ah
                 break
-        out.append(dict(title=title[:200], date=date, url=url))
+        out.append(dict(title=title[:200], date=date, dl=dl, url=url))
     return out
 
 def parse_links(html, base):
@@ -220,14 +287,26 @@ def parse_links(html, base):
     return out
 
 def merge(items):
-    seen, res = set(), []
+    """
+    三路解析结果按标题去重。
+    注意不能「先到先得」——parse_rows/parse_links 常常拿到标题却丢了日期，
+    日期只有 parse_lines 才有。按字段合并，谁有信息用谁的。
+    """
+    best, order = {}, []
     for it in items:
         k = re.sub(r"[\s\W]", "", it["title"])[:26]
-        if len(k) < 8 or k in seen:
+        if len(k) < 8:
             continue
-        seen.add(k)
-        res.append(it)
-    res.sort(key=lambda x: (x["date"] or "0000-00-00"), reverse=True)
+        cur = best.get(k)
+        if cur is None:
+            best[k] = it
+            order.append(k)
+            continue
+        for f in ("date", "dl", "url"):
+            if not cur.get(f) and it.get(f):
+                cur[f] = it[f]
+    res = [best[k] for k in order]
+    res.sort(key=lambda x: ((x.get("date") or x.get("dl") or "0000-00-00")), reverse=True)
     return res
 
 # ============================================================
@@ -279,7 +358,29 @@ def drill(page, date, max_try=10):
                 continue
     return best
 
-def crawl_render(sites, date, headless=True):
+def _scroll_deep(page, max_scroll=8, step=2600):
+    """
+    向下滚动累积加载，直到正文长度不再增长（到底）或达到 max_scroll。
+    单次滚动只能拿到首屏，跑「一周」窗口会严重漏标——央企采购平台一天几十条，
+    首屏只覆盖最近 2-3 天。这里用正文长度做探针，比每次整页解析便宜。
+    """
+    prev = -1
+    for _ in range(max_scroll):
+        try:
+            cur = page.evaluate("() => document.body ? document.body.innerText.length : 0")
+        except Exception:
+            break
+        if cur <= prev:
+            break
+        prev = cur
+        try:
+            page.mouse.wheel(0, step)
+            page.wait_for_timeout(1500)
+        except Exception:
+            break
+
+
+def crawl_render(sites, date, headless=True, max_scroll=8):
     from playwright.sync_api import sync_playwright
     res = []
     with sync_playwright() as pw:
@@ -294,14 +395,10 @@ def crawl_render(sites, date, headless=True):
             items, note = [], ""
             try:
                 page.goto(s["url"], wait_until="domcontentloaded", timeout=65000)
-                page.wait_for_timeout(7000)
-                try:
-                    page.mouse.wheel(0, 2500)
-                    page.wait_for_timeout(2500)
-                except Exception:
-                    pass
+                page.wait_for_timeout(6000)
+                _scroll_deep(page, max_scroll=max_scroll)
                 items = extract_page(page)
-                note = "首页"
+                note = "首页+滚屏"
                 if len([x for x in items if x["date"] == date]) < 3:
                     d = drill(page, date)
                     if len([x for x in d if x["date"] == date]) > len([x for x in items if x["date"] == date]):
@@ -314,14 +411,15 @@ def crawl_render(sites, date, headless=True):
                 except Exception:
                     pass
             res.append(dict(site=s, items=items, note=note, sec=round(time.time() - t0, 1)))
-            print(f'  [{s["id"]:>2}] {s["name"][:20]:<22} {len(items):>4} 条  {note}', flush=True)
+            print(f'  [{s["id"]:>2}] {s["name"][:20]:<22} {len(items):>4} 条  {note}  {round(time.time()-t0,1)}s', flush=True)
     return res
 
 def crawl_static(sites):
     def one(s):
         try:
             html = fetch_static(s["url"])
-            items = merge(parse_rows(html, s["url"]) + parse_links(html, s["url"]))
+            items = merge(parse_rows(html, s["url"]) + parse_links(html, s["url"])
+                          + parse_lines(html_to_lines(html), html_anchors(html)))
         except Exception:
             items = []
         return dict(site=s, items=items, note="static", sec=0)
@@ -371,9 +469,10 @@ def build_pools(results, date, days=30, mode="train", extra_kws=None):
     for r in results:
         s = r["site"]
         for it in r["items"]:
-            row = dict(platform=s["name"], cat=s["cat"], mode=s["mode"], **it)
+            eff = it.get("date") or it.get("dl") or ""      # 没发布日就用截止日兜底
+            row = dict(platform=s["name"], cat=s["cat"], mode=s["mode"], eff=eff, **it)
             all_items.append(row)
-            if it.get("date") and it["date"] < floor:
+            if eff and eff < floor:
                 continue
 
             if mode == "keyword":
@@ -422,53 +521,78 @@ def audit_misses(pools):
     return out
 
 
-def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=None):
+def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=None, window=1):
+    from datetime import datetime, timedelta
     os.makedirs(outdir, exist_ok=True)
     all_items, pools, reject_stat = build_pools(results, date, days, mode, extra_kws)
     today_items = [x for x in all_items if x["date"] == date]
     audit = audit_misses(pools)
 
-    def _today(lst):
-        return [x for x in lst if x["date"] == date]
+    # 窗口口径：window=1 即「当天」，window=7 即「近 7 天含当天」
+    span = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=max(1, window) - 1)).strftime("%Y-%m-%d")
 
-    keep_t, pend_t = _today(pools["keep"]), _today(pools["pending"])
+    def _eff(x):
+        """有效日期：发布日期优先，没有就用投标截止日兜底（人保e采等站只给截止日）。"""
+        return x.get("date") or x.get("dl") or ""
 
-    json.dump(dict(date=date, mode=mode, keywords=extra_kws or [],
+    def _inwin(lst):
+        """窗口内条目。日期缺失的不丢弃——投标场景下宁可多看一眼，也不能漏。"""
+        return [x for x in lst if _eff(x) and _eff(x) >= span]
+
+    def _nodate(lst):
+        return [x for x in lst if not _eff(x)]
+
+    keep_t, pend_t = _inwin(pools["keep"]), _inwin(pools["pending"])
+    keep_nd, pend_nd = _nodate(pools["keep"]), _nodate(pools["pending"])
+
+    json.dump(dict(date=date, window=window, span=span, mode=mode, keywords=extra_kws or [],
                    sites_ok=len(results), total=len(all_items),
-                   today=len(today_items),
+                   today=len(today_items), inwin=len([x for x in all_items if _eff(x) and _eff(x) >= span]),
                    keep=pools["keep"], pending=pools["pending"], reject=pools["reject"],
                    reject_stat=reject_stat, items=all_items,
                    blocked={str(k): v for k, v in BLOCKED.items()}),
               open(os.path.join(outdir, f"bid_{date}.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
 
-    L = [f"# 招投标情报日报 · {date}", "",
+    title = f"招投标情报周报 · {span} ~ {date}" if window > 1 else f"招投标情报日报 · {date}"
+    L = [f"# {title}", "",
          f"**采集范围**：{len(results)} 家平台  ",
-         f"**今日抓到**：{len(today_items)} 条  ",
-         f"**筛选口径**：{'企业培训业务规则（剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
+         f"**窗口内抓到**：{len([x for x in all_items if _eff(x) and _eff(x) >= span])} 条"
+         f"（当日 {len(today_items)} 条）  ",
+         f"**筛选口径**：{'企业培训/人力服务业务规则（准入→剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
 
     # ---------- 保留池 ----------
     L += ["## 一、保留池（可直接跟进）", "",
-          f"今日 **{len(keep_t)}** 条 / 近 {days} 天 **{len(pools['keep'])}** 条", ""]
+          f"窗口内 **{len(keep_t)}** 条", ""]
     if keep_t:
-        L += ["| 日期 | 平台 | 标题 | 命中依据 | 得分 |", "|---|---|---|---|---|"]
-        for h in sorted(keep_t, key=lambda x: (x["date"] or "0"), reverse=True):
-            L.append(f'| {h["date"] or "—"} | {h["platform"]} | [{h["title"]}]({h["url"]}) '
-                     f'| {h["reason"]} | {h["score"]} |')
+        L += ["| 发布 | 截止 | 平台 | 标题 | 命中依据 | 得分 |", "|---|---|---|---|---|---|"]
+        _k = sorted(keep_t, key=_eff, reverse=True)   # 先日期新→旧
+        for h in sorted(_k, key=lambda x: -(x.get("score") or 0)):         # 再分数高→低
+            L.append(f'| {h.get("date") or "—"} | {h.get("dl") or "—"} | {h["platform"]} '
+                     f'| [{h["title"]}]({h["url"]}) | {h["reason"]} | {h["score"]} |')
     else:
-        L.append("_今日无保留线索。_")
+        L.append("_窗口内无保留线索。_")
+    if keep_nd:
+        L += ["", f"**日期待确认（列表页未带日期，需点开看截止时间）{len(keep_nd)} 条**", ""]
+        for h in keep_nd:
+            L.append(f'- [{h["title"]}]({h["url"]}) — {h["platform"]}｜{h["reason"]}')
     L.append("")
 
     # ---------- 待定池 ----------
     L += ["## 二、待定池（建议人工扫一眼）", "",
-          f"今日 **{len(pend_t)}** 条", ""]
+          f"窗口内 **{len(pend_t)}** 条", ""]
     if pend_t:
-        L += ["| 日期 | 平台 | 标题 | 待定原因 | 得分 |", "|---|---|---|---|---|"]
-        for h in sorted(pend_t, key=lambda x: -(x.get("score") or 0)):
-            L.append(f'| {h["date"] or "—"} | {h["platform"]} | [{h["title"]}]({h["url"]}) '
-                     f'| {h["reason"]} | {h["score"]} |')
+        L += ["| 发布 | 截止 | 平台 | 标题 | 待定原因 | 得分 |", "|---|---|---|---|---|---|"]
+        _p = sorted(pend_t, key=_eff, reverse=True)
+        for h in sorted(_p, key=lambda x: -(x.get("score") or 0)):
+            L.append(f'| {h.get("date") or "—"} | {h.get("dl") or "—"} | {h["platform"]} '
+                     f'| [{h["title"]}]({h["url"]}) | {h["reason"]} | {h["score"]} |')
     else:
-        L.append("_今日无待定线索。_")
+        L.append("_窗口内无待定线索。_")
+    if pend_nd:
+        L += ["", f"**日期待确认 {len(pend_nd)} 条**", ""]
+        for h in pend_nd:
+            L.append(f'- [{h["title"]}]({h["url"]}) — {h["platform"]}｜{h["reason"]}')
     L.append("")
 
     # ---------- 遗漏体检 ----------
@@ -480,7 +604,7 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
     L.append("")
     if g:
         L += ["### 3.1 泛词培训（最需要人工确认的一类）", "",
-              "这类标题里确实是「培训」，但既没命中 74 个业务词，也没拿到交付形态分和主题分。"
+              f"这类标题里确实是「培训」，但既没命中 {len(R.KEEP_BIZ)} 组业务词，也没拿到交付形态分和主题分。"
               "方案第 3.2 条要求「仅泛化培训一词不计分」，所以它们被剔除——**这是设计如此，不是 bug**。",
               "", "| 日期 | 平台 | 标题 | 计分明细 |", "|---|---|---|---|"]
         for h in g[:40]:
@@ -506,11 +630,14 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
         L.append(f"- **#{k}** {v}")
 
     md = "\n".join(L)
-    path = os.path.join(outdir, f"招投标日报_{date}.md")
+    fname = f"招投标周报_{span}_{date}.md" if window > 1 else f"招投标日报_{date}.md"
+    path = os.path.join(outdir, fname)
     open(path, "w", encoding="utf-8").write(md)
-    print(f"\n日报已生成：{path}")
-    print(f"今日 {len(today_items)} 条 → 保留 {len(keep_t)} / 待定 {len(pend_t)} "
-          f"/ 剔除 {len(_today(pools['reject']))}")
+    print(f"\n报告已生成：{path}")
+    print(f"窗口 {span}~{date}（{len(results)} 家平台）共 {len([x for x in all_items if _eff(x) and _eff(x) >= span])} 条"
+          f" → 保留 {len(keep_t)} / 待定 {len(pend_t)}"
+          f" / 剔除 {len(_inwin(pools['reject']))}"
+          + (f" / 日期缺失 保留{len(keep_nd)}·待定{len(pend_nd)}" if (keep_nd or pend_nd) else ""))
     return path, pools["keep"]
 
 
@@ -530,6 +657,9 @@ def main():
     ap.add_argument("--headed", action="store_true")
     ap.add_argument("--out", default="bid_out")
     ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--window", type=int, default=1,
+                    help="报告窗口天数：1=当天日报，7=近7天周报（含当天）。会同时作为筛选日期下限")
+    ap.add_argument("--scroll", type=int, default=8, help="每站向下滚动次数（越大覆盖越深，越慢）")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--rules", action="store_true", help="打印筛选规则词表规模后退出")
     ap.add_argument("--from-cache", default="", metavar="JSON",
@@ -572,11 +702,11 @@ def main():
                 site=dict(name=key, cat=it.get("cat", ""), mode=it.get("mode", "")),
                 items=[]))
             by_site[key]["items"].append(dict(
-                title=it["title"], date=it.get("date", ""),
+                title=it["title"], date=it.get("date", ""), dl=it.get("dl", ""),
                 url=it.get("url", ""), train=it.get("train", False)))
         results = list(by_site.values())
         print(f"缓存重放：{len(results)} 家 / {len(cache.get('items', []))} 条\n")
-        write_report(a.date, results, extra, a.out, a.days, mode=mode, extra_kws=extra)
+        write_report(a.date, results, extra, a.out, max(a.days, a.window), mode=mode, extra_kws=extra, window=a.window)
         return
 
     todo = SITES
@@ -600,10 +730,10 @@ def main():
     if rd:
         print("— 浏览器渲染采集 —")
         try:
-            results += crawl_render(rd, a.date, headless=not a.headed)
+            results += crawl_render(rd, a.date, headless=not a.headed, max_scroll=a.scroll)
         except ImportError:
             print("!! 未安装 playwright，跳过渲染站。执行：pip install playwright")
-    write_report(a.date, results, extra, a.out, a.days, mode=mode, extra_kws=extra)
+    write_report(a.date, results, extra, a.out, max(a.days, a.window), mode=mode, extra_kws=extra, window=a.window)
 
 if __name__ == "__main__":
     main()

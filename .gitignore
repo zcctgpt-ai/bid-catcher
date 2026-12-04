@@ -8,3 +8,9 @@ bid_*.json
 venv/
 .DS_Store
 Thumbs.db
+bid_week/
+bid_wk2/
+bid_probe/
+bid_*/
+*_run.log
+招投标周报_*.md

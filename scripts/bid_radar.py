@@ -16,6 +16,9 @@ import argparse, json, os, re, ssl, subprocess, sys, tempfile, time
 import urllib.request, urllib.error
 import concurrent.futures as cf
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rules as R
+
 # ============================================================
 # 一、站点配置
 #   mode: static = HTTP 直取（快）; render = Playwright 真实浏览器（慢但能拿 JS 渲染内容）
@@ -349,30 +352,92 @@ def match_train(title, kws, neg):
 # ============================================================
 # 七、输出
 # ============================================================
-def write_report(date, results, kws, outdir, days=30):
-    os.makedirs(outdir, exist_ok=True)
-    all_items, hits = [], []
+def build_pools(results, date, days=30, mode="train", extra_kws=None):
+    """
+    把全量条目按规则分成 保留池 / 待定池 / 剔除池。
+    mode="train"   用《招投标信息 AI 筛选方案》的业务口径（默认）
+    mode="keyword" 退化为纯关键词匹配（--kw 自定义时使用）
+    """
+    from datetime import datetime, timedelta
+    try:
+        floor = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
+    except Exception:
+        floor = "0000-00-00"
+
+    pools = dict(keep=[], pending=[], reject=[])
+    reject_stat = {}
+    all_items = []
+
     for r in results:
         s = r["site"]
         for it in r["items"]:
             row = dict(platform=s["name"], cat=s["cat"], mode=s["mode"], **it)
             all_items.append(row)
-            h = match_train(it["title"], kws, DEF_NEG)
-            if h:
-                hits.append(dict(**row, kw="、".join(h)))
+            if it.get("date") and it["date"] < floor:
+                continue
 
+            if mode == "keyword":
+                h = match_train(it["title"], extra_kws or [], DEF_NEG)
+                if h:
+                    pools["keep"].append(dict(**row, groups="自定义关键词",
+                                              kw="、".join(h), score=-1,
+                                              stage="关键词", reason="命中自定义词"))
+                continue
+
+            res = R.classify(it["title"], it.get("body", ""), deep=False)
+            rec = dict(**row, groups="、".join(res.get("groups") or []),
+                       kw=res.get("reason", ""), score=res.get("score", 0),
+                       stage=res.get("stage", ""), reason=res.get("reason", ""),
+                       scoredetail=res.get("scoredetail"))
+            pools[res["status"]].append(rec)
+            if res["status"] == "reject":
+                key = res.get("cat") or res.get("stage") or "其他"
+                reject_stat[key] = reject_stat.get(key, 0) + 1
+
+    return all_items, pools, reject_stat
+
+
+def audit_misses(pools):
+    """
+    遗漏体检——直接回答「这套规则会不会漏」。
+    挑出三类最可能被误杀 / 需要人工确认的条目。
+    """
+    out = dict(
+        generic_training=[],   # 只含“培训”类泛词、但被计分剔除
+        weak_only=[],          # 只命中歧义词，已降级到待定
+        conflict=[],           # 同时命中保留词与剔除词
+    )
+    for x in pools["reject"]:
+        t = x["title"]
+        if x.get("stage") == "计分" and re.search(r"(培训|课程|讲师|师资|研修|学习|授课|教学)", t):
+            out["generic_training"].append(x)
+    for x in pools["pending"]:
+        if x.get("stage") == "歧义词":
+            out["weak_only"].append(x)
+    # 冲突检测：跨池比对标题
+    keep_titles = {x["title"] for x in pools["keep"]}
+    for x in pools["reject"]:
+        if x["title"] in keep_titles:
+            out["conflict"].append(x)
+    return out
+
+
+def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=None):
+    os.makedirs(outdir, exist_ok=True)
+    all_items, pools, reject_stat = build_pools(results, date, days, mode, extra_kws)
     today_items = [x for x in all_items if x["date"] == date]
-    from datetime import datetime, timedelta
-    try:
-        floor = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
-        hits = [h for h in hits if not h["date"] or h["date"] >= floor]
-    except Exception:
-        pass
-    today_hits = [x for x in hits if x["date"] == date] or hits
+    audit = audit_misses(pools)
 
-    json.dump(dict(date=date, keywords=kws,
+    def _today(lst):
+        return [x for x in lst if x["date"] == date]
+
+    keep_t, pend_t = _today(pools["keep"]), _today(pools["pending"])
+
+    json.dump(dict(date=date, mode=mode, keywords=extra_kws or [],
                    sites_ok=len(results), total=len(all_items),
-                   today=len(today_items), hits=hits, items=all_items,
+                   today=len(today_items),
+                   keep=pools["keep"], pending=pools["pending"], reject=pools["reject"],
+                   reject_stat=reject_stat, items=all_items,
                    blocked={str(k): v for k, v in BLOCKED.items()}),
               open(os.path.join(outdir, f"bid_{date}.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
@@ -380,30 +445,74 @@ def write_report(date, results, kws, outdir, days=30):
     L = [f"# 招投标情报日报 · {date}", "",
          f"**采集范围**：{len(results)} 家平台  ",
          f"**今日抓到**：{len(today_items)} 条  ",
-         f"**命中「{'、'.join(kws)}」**：{len(hits)} 条  ",
-         f"**已排除**：{len(BLOCKED)} 家（WAF / 需登录 / 数据源错误，见附注）", ""]
-    if kws:
-        L += ["## 一、命中线索", ""]
-        if hits:
-            L += ["| 日期 | 平台 | 标题 | 命中词 |", "|---|---|---|---|"]
-            for h in sorted(hits, key=lambda x: x["date"] or "0", reverse=True):
-                L.append(f'| {h["date"] or "—"} | {h["platform"]} | [{h["title"]}]({h["url"]}) | {h["kw"]} |')
-        else:
-            L.append("_当期未命中关键词。_")
-        L += [""]
-    L += ["## 二、各平台采集量", "", "| 平台 | 今日 | 首屏总数 | 方式 |", "|---|---|---|---|"]
+         f"**筛选口径**：{'企业培训业务规则（剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
+
+    # ---------- 保留池 ----------
+    L += ["## 一、保留池（可直接跟进）", "",
+          f"今日 **{len(keep_t)}** 条 / 近 {days} 天 **{len(pools['keep'])}** 条", ""]
+    if keep_t:
+        L += ["| 日期 | 平台 | 标题 | 命中依据 | 得分 |", "|---|---|---|---|---|"]
+        for h in sorted(keep_t, key=lambda x: (x["date"] or "0"), reverse=True):
+            L.append(f'| {h["date"] or "—"} | {h["platform"]} | [{h["title"]}]({h["url"]}) '
+                     f'| {h["reason"]} | {h["score"]} |')
+    else:
+        L.append("_今日无保留线索。_")
+    L.append("")
+
+    # ---------- 待定池 ----------
+    L += ["## 二、待定池（建议人工扫一眼）", "",
+          f"今日 **{len(pend_t)}** 条", ""]
+    if pend_t:
+        L += ["| 日期 | 平台 | 标题 | 待定原因 | 得分 |", "|---|---|---|---|---|"]
+        for h in sorted(pend_t, key=lambda x: -(x.get("score") or 0)):
+            L.append(f'| {h["date"] or "—"} | {h["platform"]} | [{h["title"]}]({h["url"]}) '
+                     f'| {h["reason"]} | {h["score"]} |')
+    else:
+        L.append("_今日无待定线索。_")
+    L.append("")
+
+    # ---------- 遗漏体检 ----------
+    L += ["## 三、遗漏体检（这套规则最可能漏掉什么）", ""]
+    g, w = audit["generic_training"], audit["weak_only"]
+    L.append(f"- **只含泛词「培训/课程/师资」但被计分剔除**：{len(g)} 条")
+    L.append(f"- **仅命中歧义词、已降级待定**：{len(w)} 条")
+    L.append(f"- **保留词与剔除词冲突**：{len(audit['conflict'])} 条")
+    L.append("")
+    if g:
+        L += ["### 3.1 泛词培训（最需要人工确认的一类）", "",
+              "这类标题里确实是「培训」，但既没命中 74 个业务词，也没拿到交付形态分和主题分。"
+              "方案第 3.2 条要求「仅泛化培训一词不计分」，所以它们被剔除——**这是设计如此，不是 bug**。",
+              "", "| 日期 | 平台 | 标题 | 计分明细 |", "|---|---|---|---|"]
+        for h in g[:40]:
+            sd = h.get("scoredetail") or {}
+            det = " ".join(f"{k}{v}" for k, v in (sd.get("detail") or {}).items())
+            L.append(f'| {h["date"] or "—"} | {h["platform"]} | [{h["title"]}]({h["url"]}) | {det} |')
+        L.append("")
+
+    # ---------- 剔除统计 ----------
+    L += ["## 四、剔除统计（按原因）", "", "| 剔除原因 | 条数 |", "|---|---|"]
+    for k, v in sorted(reject_stat.items(), key=lambda x: -x[1]):
+        L.append(f"| {k} | {v} |")
+    L += ["", ""]
+
+    # ---------- 采集量 ----------
+    L += ["## 五、各平台采集量", "", "| 平台 | 今日 | 总数 | 方式 |", "|---|---|---|---|"]
     for r in sorted(results, key=lambda x: -len([i for i in x["items"] if i["date"] == date])):
         t = len([i for i in r["items"] if i["date"] == date])
         L.append(f'| {r["site"]["name"]} | {t} | {len(r["items"])} | {r["site"]["mode"]} |')
+
     L += ["", "## 附注：已排除平台", ""]
     for k, v in BLOCKED.items():
         L.append(f"- **#{k}** {v}")
+
     md = "\n".join(L)
     path = os.path.join(outdir, f"招投标日报_{date}.md")
     open(path, "w", encoding="utf-8").write(md)
     print(f"\n日报已生成：{path}")
-    print(f"今日 {len(today_items)} 条，命中关键词 {len(hits)} 条")
-    return path, hits
+    print(f"今日 {len(today_items)} 条 → 保留 {len(keep_t)} / 待定 {len(pend_t)} "
+          f"/ 剔除 {len(_today(pools['reject']))}")
+    return path, pools["keep"]
+
 
 # ============================================================
 # 八、入口
@@ -411,8 +520,10 @@ def write_report(date, results, kws, outdir, days=30):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=time.strftime("%Y-%m-%d"))
+    ap.add_argument("--mode", default="train", choices=["train", "keyword"],
+                    help="train=企业培训业务规则（默认）；keyword=纯关键词")
     ap.add_argument("--preset", default="培训", choices=list(PRESETS) + ["无"])
-    ap.add_argument("--kw", default="")
+    ap.add_argument("--kw", default="", help="自定义关键词，逗号分隔；给了就自动切 keyword 模式")
     ap.add_argument("--sites", default="")
     ap.add_argument("--static-only", action="store_true")
     ap.add_argument("--render-only", action="store_true")
@@ -420,7 +531,23 @@ def main():
     ap.add_argument("--out", default="bid_out")
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--rules", action="store_true", help="打印筛选规则词表规模后退出")
+    ap.add_argument("--from-cache", default="", metavar="JSON",
+                    help="不重新抓取，直接用上次的 bid_YYYY-MM-DD.json 重算筛选（调规则时用）")
     a = ap.parse_args()
+
+    if a.rules:
+        st = R.stats()
+        print(f"准入门槛词：{st.get('gate', '?')} 个")
+        print(f"公告类型排除词：{st['reject_type']} 个")
+        print(f"业务内容排除词：{st['reject_biz']} 个")
+        for k, v in st["reject_biz_groups"].items():
+            print(f"    {k:<22}{v}")
+        print(f"业务保留词：{st['keep_biz']} 个")
+        for k, v in st["keep_biz_groups"].items():
+            print(f"    {k:<22}{v}")
+        print(f"资质审查类别：{st['qual_cats']} 类")
+        return
 
     if a.list:
         print(f"可抓站点 {len(SITES)} 家：")
@@ -431,8 +558,27 @@ def main():
             print(f"  [{k:>2}] {v}")
         return
 
-    kws = [k.strip() for k in a.kw.split(",") if k.strip()] if a.kw else \
-          ([] if a.preset == "无" else PRESETS[a.preset])
+    mode = "keyword" if a.kw else a.mode
+    extra = [k.strip() for k in a.kw.split(",") if k.strip()] if a.kw else \
+            ([] if a.preset == "无" else PRESETS[a.preset])
+
+    # ---- 缓存重放：只调规则、不重抓 ----
+    if a.from_cache:
+        cache = json.load(open(a.from_cache, encoding="utf-8"))
+        by_site = {}
+        for it in cache.get("items", []):
+            key = it["platform"]
+            by_site.setdefault(key, dict(
+                site=dict(name=key, cat=it.get("cat", ""), mode=it.get("mode", "")),
+                items=[]))
+            by_site[key]["items"].append(dict(
+                title=it["title"], date=it.get("date", ""),
+                url=it.get("url", ""), train=it.get("train", False)))
+        results = list(by_site.values())
+        print(f"缓存重放：{len(results)} 家 / {len(cache.get('items', []))} 条\n")
+        write_report(a.date, results, extra, a.out, a.days, mode=mode, extra_kws=extra)
+        return
+
     todo = SITES
     if a.sites:
         want = {int(x) for x in a.sites.split(",") if x.strip()}
@@ -442,7 +588,8 @@ def main():
     if a.render_only:
         todo = [s for s in todo if s["mode"] == "render"]
 
-    print(f"日期 {a.date} | 关键词 {kws or '不限'} | 站点 {len(todo)} 家\n")
+    print(f"日期 {a.date} | 口径 {'业务规则' if mode == 'train' else '关键词 ' + ','.join(extra)} "
+          f"| 站点 {len(todo)} 家\n")
     st = [s for s in todo if s["mode"] == "static"]
     rd = [s for s in todo if s["mode"] == "render"]
 
@@ -456,7 +603,7 @@ def main():
             results += crawl_render(rd, a.date, headless=not a.headed)
         except ImportError:
             print("!! 未安装 playwright，跳过渲染站。执行：pip install playwright")
-    write_report(a.date, results, kws, a.out, a.days)
+    write_report(a.date, results, extra, a.out, a.days, mode=mode, extra_kws=extra)
 
 if __name__ == "__main__":
     main()

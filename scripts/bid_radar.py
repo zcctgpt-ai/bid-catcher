@@ -458,8 +458,12 @@ BUDGET_RE = re.compile(
     r"(?:预算金额|采购预算|项目预算|最高限价|控制价|招标控制价|预算价|"
     r"合同估算价|采购估算价|预计采购金额)([^\d]{0,16})([\d,，\.]+)\s*(万元|万|元)?")
 BUYER_RE = re.compile(
-    r"(?:采购人|采购单位|招标人|招标单位|建设单位)(?:名称)?[:：\s]{0,6}"
-    r"([^\n，,。；;|]{4,40}(?:公司|集团|局|厅|委|办|院|校|中心|事业部|分行|支行|分公司|管理处|办公室))")
+    # 「招 标 人：」字间带空格极常见，前缀允许空格
+    r"(?:采\s*购\s*人|采\s*购\s*单\s*位|招\s*标\s*人|招\s*标\s*单\s*位|建\s*设\s*单\s*位)"
+    r"(?:名\s*称)?[:：\s]{0,6}"
+    r"([^\n，,。；;|]{2,40}(?:有限公司|股份有限公司|有限责任公司|集团有限公司|公司|集团|"
+    r"局|厅|委|办|院|校|中心|事业部|分行|支行|分公司|管理处|办公室))"
+    r"(?=[\s，,。；;|]|$)")
 BUYER_BAD = re.compile(r"(主体责任|穿透式|监管|要求|应当|必须|负责|按照|以下|上述)")
 
 
@@ -501,9 +505,11 @@ def extract_fields(text):
         if mb:
             unit = mb.group(3) or ("万元" if "万" in mb.group(1) else "元")
             budget = f"{mb.group(2)}{unit}"[:20]
-    mu = BUYER_RE.search(flat)
-    if mu and not BUYER_BAD.search(mu.group(1)):
-        buyer = _clean(mu.group(1))[:40]
+    for src in (text, flat):
+        mu = BUYER_RE.search(src)
+        if mu and not BUYER_BAD.search(mu.group(1)):
+            buyer = _clean(mu.group(1))[:40]
+            break
     return dl, budget, buyer
 
 
@@ -515,7 +521,7 @@ def body_is_bid(text):
     拿它审资质会得出「没有资质问题」的假结论。
     改用公告正文独有的结构性词（资格/截止/递交/预算金额/评审办法…），至少命中 3 个。
     """
-    if not text or len(text) < 400:
+    if not text or len(text) < 250:
         return False
     marks = ("资格", "截止", "递交", "报名", "预算金额", "最高限价", "评审办法",
              "联系方式", "响应文件", "采购需求", "合同履行", "开标时间", "评标")
@@ -641,6 +647,7 @@ def apply_deep(pools, reject_stat, base_map=None):
             r["score"] = res.get("score", r.get("score"))
             if res["status"] == "reject":
                 r["stage"] = res.get("stage", "深度复核")
+                r["cat"] = res.get("cat", "")
                 r["reason"] = res.get("reason", "")
                 pools["reject"].append(r)
                 key = res.get("cat") or res.get("stage") or "深度复核"

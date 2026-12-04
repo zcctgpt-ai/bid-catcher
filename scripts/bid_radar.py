@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-bid_radar —— 招投标信息雷达
+bid_radar —— 招标信息捕捉（skill: bid-catcher）
 35 家可抓平台并行采集 + 关键词精准筛选 + 日报输出
 
 用法：

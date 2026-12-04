@@ -669,13 +669,18 @@ def crawl_ccgp(max_pages=20, since="", workers=6):
             for u, h in ex.map(_one, urls):
                 pages[u] = h
         items, seen, used = [], set(), 0
+        empty = 0
         for u in urls:                       # 按页序累加，保证顺序
             h = pages.get(u) or ""
-            if not h:
-                break                        # 到上限
-            got = parse_ccgp(h, s["url"])
+            got = parse_ccgp(h, s["url"]) if h else []
             if not got:
-                break
+                # 单页抓失败（限流/超时）不能整体放弃——实测 24 页并发时
+                # 中间偶有坏页，原来直接 break，24 页只跑出 6 页 120 条。
+                empty += 1
+                if empty >= 3:               # 连续 3 页空才认定到上限
+                    break
+                continue
+            empty = 0
             used += 1
             for x in got:
                 if x["url"] in seen:
@@ -1061,14 +1066,22 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
     # 全国源覆盖时段：ccgp 列表只留最近 500 条≈半天，一天跑一次会漏掉更早的部分。
     # 把「这次跑到几点」写进报告，才能判断有没有断层。
     ccgp_cov, ccgp_n = "", 0
+    n_zcy = n_prov = n_named = 0
     for r in results:
-        if r["site"].get("mode") == "ccgp":
+        m, c = r["site"].get("mode"), r["site"].get("cat")
+        if m == "ccgp":
             ts = [x.get("ts") for x in r["items"] if x.get("ts")]
             ccgp_n += len(r["items"])
             if ts and (not ccgp_cov or ts[0] > ccgp_cov.split(" ~ ")[1]):
                 ccgp_cov = f"{ts[-1]} ~ {ts[0]}"
-    src_line = (f"**采集范围**：35 家名单站 + 中国政府采购网全国源（{ccgp_n} 条）  "
-                if ccgp_n else f"**采集范围**：{len(results)} 家平台  ")
+        elif m == "zcy":
+            n_zcy += len(r["items"])
+        elif c == "省级政采":
+            n_prov += len(r["items"])
+        else:
+            n_named += len(r["items"])
+    src_line = (f"**采集范围**：{len(results)} 个源｜名单站 {n_named} · "
+                f"省级政采 {n_prov + n_zcy} · 全国源 {ccgp_n} 条  ")
     L = [f"# {title}", "",
          src_line,
          (f"**全国源覆盖时段**：{ccgp_cov}  \n" if ccgp_cov else ""),

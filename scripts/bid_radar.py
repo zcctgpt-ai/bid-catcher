@@ -74,12 +74,38 @@ PROV_SITES = [
 ]
 
 # 政采云系：纯 JSON 接口，无需浏览器。cats 存的是「分类 ID」，运行时拼 f"{site_id}-{id}"
+# cats 的 value 也可以直接写字符串码（如山西的 "ZcyAnnouncement2"），整串当 categoryCode。
+# proto：浙江/安徽是 https；上海/湖南/山西实测必须 http，走 https 会 SSL 断连。
+# 实测日产量（2026-12-04）：上海 630 条、湖南 454 条 —— 比 ccgp 全省上报量高一个数量级。
 ZCY_SITES = [
  dict(id=57, name="浙江政府采购网", mode="zcy", host="zfcg.czt.zj.gov.cn",
       site_id=110, cat="省级政采",
       cats={"采购意向": 600268, "招标公告": 684034, "非招标公告": 511933,
             "更正公告": 912804, "资格预审公告": 306476}),
+ dict(id=58, name="上海政府采购网", mode="zcy", host="www.zfcg.sh.gov.cn", proto="http",
+      site_id=77, cat="省级政采", cats={"政府采购项目公告": 938917}),
+ dict(id=59, name="湖南政府采购网", mode="zcy", host="www.ccgp-hunan.gov.cn", proto="http",
+      site_id=160, cat="省级政采", cats={"项目信息": 396330}),
+ dict(id=60, name="山西政府采购网", mode="zcy", host="www.ccgp-shanxi.gov.cn", proto="http",
+      site_id=7, cat="省级政采", page_size=50, gap=3.0,
+      cats={"项目公告": "ZcyAnnouncement2"}),
 ]
+
+# 同一套接口，但纯 HTTP 会返回 JS 挑战页，必须在浏览器内 fetch。
+# 实测日产量（2026-12-04）：吉林 80 条、新疆 28 条、青海 1 条（青海本身发布量极小）。
+ZCY_BROWSER_SITES = [
+ dict(id=61, name="吉林政府采购网", mode="zcy", host="www.ccgp-jilin.gov.cn", proto="http",
+      site_id=104, cat="省级政采", cats={"项目公告": "ZcyAnnouncement2"}),
+ dict(id=62, name="新疆政府采购网", mode="zcy", host="www.ccgp-xinjiang.gov.cn", proto="http",
+      site_id=65, cat="省级政采",
+      cats={"项目公告": "ZcyAnnouncement2", "采购意向": "ZcyAnnouncement1"}),
+ dict(id=63, name="青海政府采购网", mode="zcy", host="www.ccgp-qinghai.gov.cn", proto="http",
+      site_id=63, cat="省级政采", cats={"项目公告": "ZcyAnnouncement3001"}),
+]
+
+# 政采云但加了指纹校验（captcha.ticket.error），浏览器内 fetch 仍被拦：
+# 安徽 www.ccgp-anhui.gov.cn、广西 www.ccgp-guangxi.gov.cn
+# 需先拿到 captcha ticket（调 /portal/captcha 之类接口换 token），暂列待攻。
 
 # 已确认抓不到的 14 家：默认跳过，不浪费时间和 IP
 BLOCKED = {
@@ -488,13 +514,13 @@ def crawl_static(sites):
 # 返回字段比列表页更全——publishDate 精确到分钟、bidOpeningTime（开标时间）、
 # purchaseName（采购人）、projectCode、gpCatalogName（品目）直接给，无需抓详情页。
 # ============================================================
-def _zcy_post(host, payload, timeout=25):
+def _zcy_post(host, payload, timeout=25, proto="https"):
     import urllib.request
     body = json.dumps(payload).encode()
     hd = {"User-Agent": UA, "Content-Type": "application/json;charset=UTF-8",
           "Accept": "application/json, text/plain, */*",
-          "Origin": f"https://{host}", "Referer": f"https://{host}/"}
-    req = urllib.request.Request(f"https://{host}/portal/category", data=body,
+          "Origin": f"{proto}://{host}", "Referer": f"{proto}://{host}/"}
+    req = urllib.request.Request(f"{proto}://{host}/portal/category", data=body,
                                  headers=hd, method="POST")
     with urllib.request.urlopen(req, timeout=timeout, context=_ctx()) as r:
         return json.loads(r.read().decode("utf-8", "ignore"))
@@ -510,24 +536,39 @@ def _ts2date(ts):
 
 
 def crawl_zcy(sites, since, until, max_pages=12):
-    """政采云系：按分类翻页，只取 [since, until] 窗口内。"""
+    """政采云系：按分类翻页，只取 [since, until] 窗口内。
+
+    cats 的 value 支持两种写法：
+      · int   → 拼成 "{site_id}-{值}"（如浙江 110-684034）
+      · str   → 整串直接当 categoryCode（如山西 "ZcyAnnouncement2"）
+    各省 proto 不同：浙江/安徽是 https，上海/湖南/山西是 http。
+    """
     from urllib.parse import quote
 
     def one(s):
         items, err = [], ""
+        proto = s.get("proto", "https")
+        # 个别省（山西）有严格频率限制：连发几次就 429，与 pageSize 无关。
+        # 用 site 级 gap 限速，page_size 也可按站调小。
+        ps = s.get("page_size", 100)
+        gap = s.get("gap", 0)
         for cname, cid in s["cats"].items():
-            code = f'{s["site_id"]}-{cid}'
+            code = cid if isinstance(cid, str) else f'{s["site_id"]}-{cid}'
             for pn in range(1, max_pages + 1):
                 try:
                     d = _zcy_post(s["host"], {
-                        "pageNo": pn, "pageSize": 100, "categoryCode": code,
+                        "pageNo": pn, "pageSize": ps, "categoryCode": code,
                         "isGov": True, "_t": 0,
-                        "publishDateBegin": since, "publishDateEnd": until})
+                        "publishDateBegin": since, "publishDateEnd": until},
+                        proto=proto)
                     dd = d["result"]["data"]
                     arr = dd.get("data") or []
                 except Exception as e:
                     err = type(e).__name__
                     break
+                if gap:
+                    import time as _t
+                    _t.sleep(gap)
                 for x in arr:
                     dt = _ts2date(x.get("publishDate"))
                     if not dt or dt < since:
@@ -542,7 +583,7 @@ def crawl_zcy(sites, since, until, max_pages=12):
                         btype=cname, region=_clean(x.get("districtName") or ""),
                         buyer=_clean(x.get("purchaseName") or ""),
                         proj=_clean(x.get("projectName") or "")))
-                if len(items) and len(arr) < 100:
+                if len(items) and len(arr) < ps:
                     break
                 if not arr:
                     break
@@ -554,6 +595,97 @@ def crawl_zcy(sites, since, until, max_pages=12):
             out.append(r)
             nd = len([x for x in r["items"] if since <= (x["date"] or "") <= until])
             print(f'  [{r["site"]["id"]:>2}] {r["site"]["name"][:20]:<22} {nd:>4} 条  {r["note"]}', flush=True)
+    return out
+
+
+def crawl_zcy_browser(sites, since, until, max_pages=8, page_size=50):
+    """政采云「需过 JS 反爬挑战」的省：在已渲染页面内 fetch，复用挑战后的 cookie。
+
+    实测 2026-12-04：吉林 / 新疆 / 青海的 /portal/category 纯 HTTP 返回
+    <textarea id="renderData"> 的 JS 挑战页（阿里云滑块前置），拿不到 JSON。
+    但在已渲染的页面里 fetch 同域接口就正常——不必解验证码。
+    代价：每省起一次浏览器 + 等首页渲染，约 8-12 秒。
+    """
+    from urllib.parse import quote
+    from playwright.sync_api import sync_playwright
+
+    JS = """
+    async ([code, pn, size, since, until]) => {
+      try {
+        const r = await fetch('/portal/category', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json;charset=UTF-8',
+                    'Accept': 'application/json, text/plain, */*'},
+          body: JSON.stringify({pageNo: pn, pageSize: size, categoryCode: code,
+                                isGov: true, _t: 0,
+                                publishDateBegin: since, publishDateEnd: until})
+        });
+        const t = await r.text();
+        let d;
+        try { d = JSON.parse(t); } catch (e) { return {err: 'nonjson'}; }
+        const dd = (d.result && d.result.data) || {};
+        const arr = dd.data || [];
+        return {total: dd.total, items: arr.map(x => ({
+          title: x.title || '', aid: x.articleId || '',
+          pub: x.publishDate || 0, open: x.bidOpeningTime || 0,
+          dist: x.districtName || '', buyer: x.purchaseName || ''}))};
+      } catch (e) { return {err: String(e).slice(0, 60)}; }
+    }
+    """
+    out = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="chrome", headless=True,
+                                     args=["--no-sandbox", "--disable-dev-shm-usage"])
+        for s in sites:
+            items, err, used = [], "", 0
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1400, "height": 1000},
+                                          locale="zh-CN", user_agent=UA)
+                page = ctx.new_page()
+                page.set_default_timeout(40000)
+                proto = s.get("proto", "http")
+                page.goto(f'{proto}://{s["host"]}/', wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(5000)
+                for cname, cid in s["cats"].items():
+                    code = cid if isinstance(cid, str) else f'{s["site_id"]}-{cid}'
+                    for pn in range(1, max_pages + 1):
+                        r = page.evaluate(JS, [code, pn, page_size, since, until])
+                        if r.get("err"):
+                            err = r["err"]
+                            break
+                        arr = r.get("items") or []
+                        used += 1
+                        for x in arr:
+                            dt = _ts2date(x.get("pub"))
+                            if not dt or dt < since:
+                                continue
+                            items.append(dict(
+                                title=clean_title(x.get("title") or ""),
+                                rawtitle=_clean(x.get("title") or "")[:200],
+                                date=dt, ts=_ts2date(x.get("open")) or "",
+                                dl=_ts2date(x.get("open")),
+                                url=(f'https://{s["host"]}/luban/detail?parentId=600007&articleId={quote(x["aid"])}'
+                                     if x.get("aid") else ""),
+                                btype=cname, region=_clean(x.get("dist") or ""),
+                                buyer=_clean(x.get("buyer") or ""), proj=""))
+                        if len(arr) < page_size:
+                            break
+                        page.wait_for_timeout(500)
+            except Exception as e:
+                err = type(e).__name__
+            finally:
+                try:
+                    ctx and ctx.close()
+                except Exception:
+                    pass
+            out.append(dict(site=s, items=merge(items),
+                            note=f"zcy-js:{used}页" + (f":{err}" if err else ""), sec=0))
+            print(f'  [{s["id"]:>2}] {s["name"][:20]:<22} {len(items):>4} 条  {out[-1]["note"]}', flush=True)
+        try:
+            browser.close()
+        except Exception:
+            pass
     return out
 
 
@@ -670,6 +802,7 @@ def crawl_ccgp(max_pages=20, since="", workers=6):
                 pages[u] = h
         items, seen, used = [], set(), 0
         empty = 0
+        stale = 0
         for u in urls:                       # 按页序累加，保证顺序
             h = pages.get(u) or ""
             got = parse_ccgp(h, s["url"]) if h else []
@@ -687,8 +820,19 @@ def crawl_ccgp(max_pages=20, since="", workers=6):
                     continue
                 seen.add(x["url"])
                 items.append(x)
-            if since and got[-1]["date"] and got[-1]["date"] < since:
-                break
+            # 日期止损：实测 ccgp 存在「个别页返回旧缓存」的坑——2026-12-04
+            # 抓 /cggg/dfgg/ 时第 11 页返回的是 12-02 的内容，原来用 got[-1]
+            # 判断，当场 break，只拿到 11 页 220 条；实际 24 页 460 条，漏 52%。
+            # 改法：① 用页内「最大日期」而非末条（防列表乱序/推荐位污染）；
+            #       ② 必须连续 3 页都早于 since 才认定真的翻过了窗口。
+            _dts = [x["date"] for x in got if x.get("date")]
+            _pmax = max(_dts) if _dts else ""
+            if since and _pmax and _pmax < since:
+                stale += 1
+                if stale >= 3:
+                    break
+            else:
+                stale = 0
         items.sort(key=lambda x: x["date"] or "", reverse=True)
         res.append(dict(site=s, items=items, note=f"{used}页", sec=0))
         _ts = [x["ts"] for x in items if x.get("ts")]
@@ -1245,9 +1389,23 @@ def main():
         return
 
     if a.list:
-        print(f"可抓站点 {len(SITES)} 家：")
+        print(f"名单站 {len(SITES)} 家：")
         for s in SITES:
             print(f'  [{s["id"]:>2}] {s["name"]:<24} {s["mode"]:<7} {s["cat"]}')
+        print(f"\n省级政采·静态直采 {len(PROV_SITES)} 家：")
+        for s in PROV_SITES:
+            print(f'  [{s["id"]:>2}] {s["name"]:<24} {s["mode"]:<7} {s["url"]}')
+        print(f"\n省级政采·政采云接口 {len(ZCY_SITES)} 家：")
+        for s in ZCY_SITES:
+            print(f'  [{s["id"]:>2}] {s["name"]:<24} zcy     {"分类 " + str(len(s["cats"])) + " 项"}  {s.get("proto", "https")}://{s["host"]}')
+        print(f"\n省级政采·政采云接口（需过 JS 挑战，走浏览器）{len(ZCY_BROWSER_SITES)} 家：")
+        for s in ZCY_BROWSER_SITES:
+            print(f'  [{s["id"]:>2}] {s["name"]:<24} zcy-js  {"分类 " + str(len(s["cats"])) + " 项"}  {s.get("proto", "https")}://{s["host"]}')
+        print(f"\n全国政府采购网 {len(CCGP_SITES)} 个：")
+        for s in CCGP_SITES:
+            print(f'  [{s["id"]:>3}] {s["name"]:<24} {s["mode"]:<7} {s["url"]}')
+        _tot = len(SITES) + len(PROV_SITES) + len(ZCY_SITES) + len(ZCY_BROWSER_SITES) + len(CCGP_SITES)
+        print(f"\n合计信息源 {_tot} 个（名单站 {len(SITES)} + 省级 {len(PROV_SITES) + len(ZCY_SITES) + len(ZCY_BROWSER_SITES)} + 全国 {len(CCGP_SITES)}）")
         print(f"\n已排除 {len(BLOCKED)} 家：")
         for k, v in BLOCKED.items():
             print(f"  [{k:>2}] {v}")
@@ -1290,6 +1448,7 @@ def main():
     st = [s for s in todo if s["mode"] == "static"]
     rd = [s for s in todo if s["mode"] == "render"]
     zc = [] if a.no_prov else [s for s in ZCY_SITES if not a.sites or s["id"] in {int(x) for x in a.sites.split(",") if x.strip()}]
+    zcb = [] if a.no_prov else [s for s in ZCY_BROWSER_SITES if not a.sites or s["id"] in {int(x) for x in a.sites.split(",") if x.strip()}]
 
     results = []
     if not a.no_ccgp:
@@ -1316,6 +1475,18 @@ def main():
             results += crawl_zcy(zc, _since2, a.date)
         except Exception as e:
             print(f"  !! 政采云采集失败：{type(e).__name__} {e}")
+    if zcb:
+        from datetime import datetime as _dt3, timedelta as _td3
+        try:
+            _since3 = (_dt3.strptime(a.date, "%Y-%m-%d")
+                       - _td3(days=max(1, a.window) - 1)).strftime("%Y-%m-%d")
+        except Exception:
+            _since3 = a.date
+        print("— 政采云省级平台（需过 JS 挑战，走浏览器）—")
+        try:
+            results += crawl_zcy_browser(zcb, _since3, a.date)
+        except Exception as e:
+            print(f"  !! 政采云浏览器通道失败：{type(e).__name__} {e}")
     if st:
         print("— 静态采集 —")
         results += crawl_static(st)

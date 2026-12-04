@@ -1226,12 +1226,43 @@ def write_report(date, results, kws, outdir, days=30, mode="train", extra_kws=No
             n_named += len(r["items"])
     src_line = (f"**采集范围**：{len(results)} 个源｜名单站 {n_named} · "
                 f"省级政采 {n_prov + n_zcy} · 全国源 {ccgp_n} 条  ")
-    L = [f"# {title}", "",
-         src_line,
-         (f"**全国源覆盖时段**：{ccgp_cov}  \n" if ccgp_cov else ""),
-         f"**窗口内抓到**：{len([x for x in all_items if _eff(x) and _eff(x) >= span])} 条"
-         f"（当日 {len(today_items)} 条）  ",
-         f"**筛选口径**：{'企业培训业务规则（准入→剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
+
+    # ---------- 源健康度：整类归零必须写进报告 ----------
+    # 教训（2026-12-04）：别人机器上渲染内核不可用，30 个源静默返回 0 条，
+    # 报告看起来一切正常，只是总量从 4000+ 掉到 1152，靠人对数字才能发现。
+    # 这里主动报警，让「抓取不完整」自曝，而不是等用户比对。
+    _zh = {s["id"] for s in ZCY_BROWSER_SITES}
+    _groups = [
+        ("浏览器渲染", lambda r: r["site"].get("mode") == "render",
+         "多半是 Chrome 内核不可用，跑 python scripts/doctor.py 确认"),
+        ("政采云接口", lambda r: r["site"].get("mode") == "zcy" and r["site"]["id"] not in _zh,
+         "多半是 IP 限流或 proto 配错（上海/湖南/山西必须 http）"),
+        ("政采云 JS 通道", lambda r: r["site"].get("mode") == "zcy" and r["site"]["id"] in _zh,
+         "该通道要起浏览器，确认 Chrome 可用"),
+        ("全国政采", lambda r: r["site"].get("mode") == "ccgp",
+         "ccgp 对同 IP 高频抓取会拦，等几小时再试"),
+        ("静态直采", lambda r: r["site"].get("mode") == "static",
+         "静态站整类归零通常是本机网络/DNS 问题"),
+    ]
+    _alert = []
+    for _label, _fn, _hint in _groups:
+        _ns = [len(r["items"]) for r in results if _fn(r)]
+        if _ns and sum(_ns) == 0:
+            _alert.append(f"**{_label} {len(_ns)} 个源全部返回 0 条** —— {_hint}")
+    _zero_names = [r["site"]["name"] for r in results if not r["items"]]
+    if _zero_names and not _alert:
+        _show = "、".join(_zero_names[:8]) + ("…" if len(_zero_names) > 8 else "")
+        _alert.append(f"**{len(_zero_names)} 个源返回 0 条**：{_show}")
+    L = [f"# {title}", "", src_line]
+    if _alert:
+        L += ["", "> ⚠️ **本轮抓取不完整，条数不可用于对比历史**"]
+        L += [f"> {a}" for a in _alert]
+    if ccgp_cov:
+        L += ["", f"**全国源覆盖时段**：{ccgp_cov}"]
+    L += ["",
+          f"**窗口内抓到**：{len([x for x in all_items if _eff(x) and _eff(x) >= span])} 条"
+          f"（当日 {len(today_items)} 条）  ",
+          f"**筛选口径**：{'企业培训业务规则（准入→剔除→保留→计分）' if mode == 'train' else '自定义关键词'}  ", ""]
 
     # ---------- 保留池 ----------
     L += ["## 一、保留池（可直接跟进）", "",

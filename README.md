@@ -33,6 +33,7 @@
 ```bash
 pip install playwright          # 需本机已装 Chrome，脚本直接复用，不下载内核
 
+python scripts/doctor.py                             # 装完先跑：自检环境，10 秒，不触发限流
 python scripts/bid_radar.py                          # 抓当天，按企业培训业务规则筛选
 python scripts/bid_radar.py --date 2026-12-05        # 指定日期
 python scripts/bid_radar.py --rules                  # 查看规则词表规模

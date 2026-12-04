@@ -14,6 +14,7 @@ bid_radar —— 招标信息捕捉（skill: bid-catcher）
 """
 import argparse, json, os, re, ssl, subprocess, sys, tempfile, time
 import urllib.request, urllib.error
+from urllib.parse import urljoin
 import concurrent.futures as cf
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -60,6 +61,24 @@ SITES = [
  dict(id=43, name="西部矿业阳光电商", mode="render", url="https://ec.westmining.com", cat="地方国企"),
  dict(id=47, name="中化电子招投标", mode="render", url="https://ebid.sinochemitc.com/web-portal/#/home", cat="央企"),
  dict(id=48, name="中国石油招标投标网", mode="render", url="https://www.cnpcbidding.com/", cat="央企"),
+]
+
+# 省级政府采购平台：首页静态即公告列表的 6 省（实测 2026-12-04，零适配）
+PROV_SITES = [
+ dict(id=51, name="湖北省政府采购网", mode="static", url="http://www.ccgp-hubei.gov.cn/", cat="省级政采"),
+ dict(id=52, name="天津市政府采购网", mode="static", url="http://www.ccgp-tianjin.gov.cn/", cat="省级政采"),
+ dict(id=53, name="西藏自治区政府采购网", mode="static", url="http://www.ccgp-xizang.gov.cn/", cat="省级政采"),
+ dict(id=54, name="河南省政府采购网", mode="static", url="https://zfcg.henan.gov.cn/", cat="省级政采"),
+ dict(id=55, name="江苏省政府采购网", mode="static", url="http://www.ccgp-jiangsu.gov.cn/", cat="省级政采"),
+ dict(id=56, name="云南省政府采购网", mode="static", url="http://www.ccgp-yunnan.gov.cn/", cat="省级政采"),
+]
+
+# 政采云系：纯 JSON 接口，无需浏览器。cats 存的是「分类 ID」，运行时拼 f"{site_id}-{id}"
+ZCY_SITES = [
+ dict(id=57, name="浙江政府采购网", mode="zcy", host="zfcg.czt.zj.gov.cn",
+      site_id=110, cat="省级政采",
+      cats={"采购意向": 600268, "招标公告": 684034, "非招标公告": 511933,
+            "更正公告": 912804, "资格预审公告": 306476}),
 ]
 
 # 已确认抓不到的 14 家：默认跳过，不浪费时间和 IP
@@ -291,21 +310,40 @@ def merge(items):
     三路解析结果按标题去重。
     注意不能「先到先得」——parse_rows/parse_links 常常拿到标题却丢了日期，
     日期只有 parse_lines 才有。按字段合并，谁有信息用谁的。
+
+    还有一个坑：同一站在不同解析路径下会给出完整版和截断版标题
+    （河南实测「洛阳市预算绩效评价中心2024年…」和「洛阳市预算绩效评…」同条出现）。
+    精确 key 匹配不上，所以按前 8 字分桶后做前缀包含判定。
     """
     best, order = {}, []
+    entries, buckets = [], {}   # entries: [(key, item)]；buckets: 前 8 字 → [下标]
     for it in items:
         k = re.sub(r"[\s\W]", "", it["title"])[:26]
         if len(k) < 8:
             continue
-        cur = best.get(k)
-        if cur is None:
-            best[k] = it
-            order.append(k)
+        head = k[:8]
+        idx = None
+        for i in buckets.get(head, ()):
+            ek = entries[i][0]
+            if k.startswith(ek) or ek.startswith(k):
+                idx = i
+                break
+        if idx is None:
+            entries.append((k, it))
+            buckets.setdefault(head, []).append(len(entries) - 1)
             continue
-        for f in ("date", "dl", "url"):
-            if not cur.get(f) and it.get(f):
-                cur[f] = it[f]
-    res = [best[k] for k in order]
+        ek, eit = entries[idx]
+        if len(k) > len(ek):                 # 新标题更完整：换 key，字段互补
+            merged = dict(it)
+            for f in ("date", "dl", "url"):
+                if not merged.get(f) and eit.get(f):
+                    merged[f] = eit[f]
+            entries[idx] = (k, merged)
+        else:                                # 老标题更长，只补字段
+            for f in ("date", "dl", "url"):
+                if not eit.get(f) and it.get(f):
+                    eit[f] = it[f]
+    res = [it for _, it in entries]
     res.sort(key=lambda x: ((x.get("date") or x.get("dl") or "0000-00-00")), reverse=True)
     return res
 
@@ -422,13 +460,102 @@ def crawl_static(sites):
                           + parse_lines(html_to_lines(html), html_anchors(html)))
         except Exception:
             items = []
-        return dict(site=s, items=items, note="static", sec=0)
+        # 出口统一规范化：三路解析各有各的毛病，在这里收口
+        #   1) 标题带代理机构后缀/[平台前缀]/截断拼接 → clean_title
+        #   2) 相对 URL 补全（河南实测会吐出 /henan/content?infoId=…）
+        for it in items:
+            it["title"] = clean_title(it.get("title") or "")
+            u = (it.get("url") or "").strip()
+            if u and not u.startswith("http"):
+                if u.startswith("//"):
+                    u = "https:" + u
+                elif u.startswith("/"):
+                    u = urljoin(s["url"], u)
+            it["url"] = u
+        return dict(site=s, items=merge(items), note="static", sec=0)
     out = []
     with cf.ThreadPoolExecutor(max_workers=6) as ex:
         for r in ex.map(one, sites):
             out.append(r)
             print(f'  [{r["site"]["id"]:>2}] {r["site"]["name"][:20]:<22} {len(r["items"]):>4} 条  static', flush=True)
     return out
+
+
+# ============================================================
+# 四之二、政采云系省级平台（纯 JSON 接口，无浏览器、无验证）
+#
+# 实测浙江：POST /portal/category 即可，pageSize 最大 100。
+# 返回字段比列表页更全——publishDate 精确到分钟、bidOpeningTime（开标时间）、
+# purchaseName（采购人）、projectCode、gpCatalogName（品目）直接给，无需抓详情页。
+# ============================================================
+def _zcy_post(host, payload, timeout=25):
+    import urllib.request
+    body = json.dumps(payload).encode()
+    hd = {"User-Agent": UA, "Content-Type": "application/json;charset=UTF-8",
+          "Accept": "application/json, text/plain, */*",
+          "Origin": f"https://{host}", "Referer": f"https://{host}/"}
+    req = urllib.request.Request(f"https://{host}/portal/category", data=body,
+                                 headers=hd, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout, context=_ctx()) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def _ts2date(ts):
+    """毫秒时间戳 → YYYY-MM-DD；失败返回空串。"""
+    try:
+        from datetime import datetime as _dt
+        return _dt.fromtimestamp(int(ts) / 1000).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def crawl_zcy(sites, since, until, max_pages=12):
+    """政采云系：按分类翻页，只取 [since, until] 窗口内。"""
+    from urllib.parse import quote
+
+    def one(s):
+        items, err = [], ""
+        for cname, cid in s["cats"].items():
+            code = f'{s["site_id"]}-{cid}'
+            for pn in range(1, max_pages + 1):
+                try:
+                    d = _zcy_post(s["host"], {
+                        "pageNo": pn, "pageSize": 100, "categoryCode": code,
+                        "isGov": True, "_t": 0,
+                        "publishDateBegin": since, "publishDateEnd": until})
+                    dd = d["result"]["data"]
+                    arr = dd.get("data") or []
+                except Exception as e:
+                    err = type(e).__name__
+                    break
+                for x in arr:
+                    dt = _ts2date(x.get("publishDate"))
+                    if not dt or dt < since:
+                        continue
+                    aid = x.get("articleId") or ""
+                    items.append(dict(
+                        title=clean_title(x.get("title") or ""),
+                        rawtitle=_clean(x.get("title") or "")[:200],
+                        date=dt, ts=_ts2date(x.get("bidOpeningTime")) or "",
+                        dl=_ts2date(x.get("bidOpeningTime")),
+                        url=f'https://{s["host"]}/luban/detail?parentId=600007&articleId={quote(aid)}' if aid else "",
+                        btype=cname, region=_clean(x.get("districtName") or ""),
+                        buyer=_clean(x.get("purchaseName") or ""),
+                        proj=_clean(x.get("projectName") or "")))
+                if len(items) and len(arr) < 100:
+                    break
+                if not arr:
+                    break
+        return dict(site=s, items=merge(items), note=("zcy" + (f":{err}" if err else "")), sec=0)
+
+    out = []
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        for r in ex.map(one, sites):
+            out.append(r)
+            nd = len([x for x in r["items"] if since <= (x["date"] or "") <= until])
+            print(f'  [{r["site"]["id"]:>2}] {r["site"]["name"][:20]:<22} {nd:>4} 条  {r["note"]}', flush=True)
+    return out
+
 
 # ============================================================
 # 五之二、中国政府采购网（ccgp.gov.cn）——不需要人机验证的全国源
@@ -463,18 +590,44 @@ CCGP_ITEM = re.compile(
 AGENT_PREFIX = re.compile(
     r"^.{2,44}?(?:有限公司|有限责任公司|股份有限公司|公司|中心|事务所|研究院|交易平台)关于")
 PLATFORM_PREFIX = re.compile(r"^[［【\[][^］】\]]{0,24}[］】\]]")
+# 浙江/山东等政采云系把代理机构挂在**标题末尾**：「…征集公告[玉环市公共资源交易中心]」
+# 不清掉会让「咨询」「中心」撞词：实测浙江一天 14 条培训命中里 12 条是这么来的。
+AGENT_SUFFIX = re.compile(
+    r"[［【\[]\s*([^］】\]]{2,30}?)\s*[］】\]]\s*$")
 
 
 def clean_title(t):
     """
-    剥掉标题里的代理机构前缀与平台前缀。
+    剥掉标题里的代理机构前缀/后缀与平台前缀。
     ccgp 的标题大量长这样：「中纬工程管理咨询有限公司关于苍南县第三人民医院…项目」
     前缀里的「咨询」「中心」会污染关键词命中，也会把采购人挤到 40 字之外。
     """
     t = _clean(t)
     t = PLATFORM_PREFIX.sub("", t)
     t = AGENT_PREFIX.sub("", t)
-    return _clean(t)
+    m = AGENT_SUFFIX.search(t)
+    if m and re.search(r"公司|中心|事务所|研究院|集团|学院|大学|局|厅|院|校|所|站|平台", m.group(1)) \
+            and not re.search(r"磋商|谈判|询价|公开|邀请|竞争|单一|框架|二次|重新", m.group(1)):
+        t = t[:m.start()]
+    return _clean(_dedupe_ellipsis(t))
+
+
+def _dedupe_ellipsis(t):
+    """
+    修「截断版 + 完整版」拼接：河南实测会产出
+    「洛阳市预算绩效评... 洛阳市预算绩效评价中心2024年绩效评价评估框架性协议采购...」
+    这类标题在报告里重复出现，且让去重 key 对不上。取重复段里最长的那一段。
+    """
+    parts = [p.strip() for p in re.split(r"\.{3,}|…{1,2}", t)]
+    parts = [p for p in parts if len(p) >= 6]
+    if len(parts) < 2:
+        return t
+    keep = []
+    for p in parts:
+        if any(p[:8] in q for q in parts if len(q) > len(p)):
+            continue
+        keep.append(p)
+    return max(keep, key=len) if keep else t
 
 
 def parse_ccgp(html, base):
@@ -1056,7 +1209,9 @@ def main():
     ap.add_argument("--ccgp-pages", type=int, default=25,
                     help="中国政府采购网抓多少页（每页 20 条；实测列表上限 25 页≈1 天全量）")
     ap.add_argument("--no-ccgp", action="store_true",
-                    help="不抓中国政府采购网（只跑 35 家名单站）")
+                    help="不抓中国政府采购网（只跑名单站）")
+    ap.add_argument("--no-prov", action="store_true",
+                    help="不抓省级政府采购平台（6 省静态 + 政采云接口）")
     ap.add_argument("--no-deep", action="store_true",
                     help="跳过正文级资质审查（不抓详情页，快但会漏「投不了」的标）")
     ap.add_argument("--from-cache", default="", metavar="JSON",
@@ -1107,10 +1262,11 @@ def main():
                      extra_kws=extra, window=a.window, deep=not a.no_deep)
         return
 
-    todo = SITES
+    pool = SITES + ([] if a.no_prov else PROV_SITES)
+    todo = pool
     if a.sites:
         want = {int(x) for x in a.sites.split(",") if x.strip()}
-        todo = [s for s in SITES if s["id"] in want]
+        todo = [s for s in pool if s["id"] in want]
     if a.static_only:
         todo = [s for s in todo if s["mode"] == "static"]
     if a.render_only:
@@ -1120,6 +1276,7 @@ def main():
           f"| 站点 {len(todo)} 家\n")
     st = [s for s in todo if s["mode"] == "static"]
     rd = [s for s in todo if s["mode"] == "render"]
+    zc = [] if a.no_prov else [s for s in ZCY_SITES if not a.sites or s["id"] in {int(x) for x in a.sites.split(",") if x.strip()}]
 
     results = []
     if not a.no_ccgp:
@@ -1134,6 +1291,18 @@ def main():
             results += crawl_ccgp(max_pages=a.ccgp_pages, since=_since, workers=6)
         except Exception as e:
             print(f"  !! ccgp 采集失败：{type(e).__name__} {e}")
+    if zc:
+        from datetime import datetime as _dt2, timedelta as _td2
+        try:
+            _since2 = (_dt2.strptime(a.date, "%Y-%m-%d")
+                       - _td2(days=max(1, a.window) - 1)).strftime("%Y-%m-%d")
+        except Exception:
+            _since2 = a.date
+        print("— 政采云省级平台（JSON 接口）—")
+        try:
+            results += crawl_zcy(zc, _since2, a.date)
+        except Exception as e:
+            print(f"  !! 政采云采集失败：{type(e).__name__} {e}")
     if st:
         print("— 静态采集 —")
         results += crawl_static(st)
